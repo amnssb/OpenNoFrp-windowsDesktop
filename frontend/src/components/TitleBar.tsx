@@ -1,0 +1,165 @@
+import {
+  ArrowUpRight,
+  Menu,
+  Minus,
+  Moon,
+  Plus,
+  Square,
+  Sun,
+  X,
+} from 'lucide-react';
+import type { OverviewStatus, Profile } from '../types';
+import { tunnelStateMeta } from '../lib/format';
+import { windowClose, windowMinimise, windowToggleMaximise } from '../lib/bridge';
+
+interface TitleBarProps {
+  overview: OverviewStatus | null;
+  profiles: Profile[];
+  switchingProfile: boolean;
+  resolvedTheme: 'light' | 'dark';
+  closeToTray: boolean;
+  onSwitchProfile: (id: string) => void;
+  onToggleTheme: () => void;
+  onOpenOnboarding: () => void;
+  onToggleMobileNav: () => void;
+  onClickStatusPill: () => void;
+}
+
+export function TitleBar({
+  overview,
+  profiles,
+  switchingProfile,
+  resolvedTheme,
+  closeToTray,
+  onSwitchProfile,
+  onToggleTheme,
+  onOpenOnboarding,
+  onToggleMobileNav,
+  onClickStatusPill,
+}: TitleBarProps) {
+  const tunnelMeta = tunnelStateMeta(overview?.tunnel_state);
+  const activeProfileId = overview?.active_profile_id || profiles[0]?.id || '';
+
+  return (
+    <header className="wails-drag h-12 shrink-0 px-3 sm:px-4 border-b border-[var(--border)] bg-[var(--sidebar)] flex items-center justify-between gap-2 select-none">
+      <div className="flex items-center gap-2.5 min-w-0">
+        <button
+          type="button"
+          onClick={onToggleMobileNav}
+          className="wails-nodrag md:hidden w-7 h-7 rounded-lg border border-[var(--border)] bg-[var(--card)] grid place-items-center text-[var(--foreground)] hover:bg-[var(--secondary)] cursor-pointer"
+          title="切换导航菜单"
+          aria-label="切换导航菜单"
+        >
+          <Menu className="w-4 h-4" />
+        </button>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <div className="w-6 h-6 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] grid place-items-center shadow-sm">
+            <ArrowUpRight className="w-3.5 h-3.5 stroke-[2.5]" />
+          </div>
+          <span className="font-semibold text-sm tracking-tight">OpenNoFrp</span>
+          <span className="hidden sm:inline text-xs text-[var(--muted-foreground)] font-medium">
+            Desktop
+          </span>
+        </div>
+
+        <span className="hidden sm:inline text-[var(--border)] text-sm">/</span>
+
+        <div className="wails-nodrag relative min-w-0">
+          <select
+            value={activeProfileId}
+            disabled={switchingProfile || profiles.length === 0}
+            onChange={(e) => onSwitchProfile(e.target.value)}
+            aria-label="切换配置档案"
+            className="text-xs bg-[var(--card)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-[var(--foreground)] cursor-pointer max-w-[180px] sm:max-w-[260px] truncate focus:outline-none focus:border-[var(--primary)] disabled:opacity-60"
+          >
+            {profiles.length === 0 ? (
+              <option value="">
+                {overview?.active_profile_name
+                  ? `${overview.active_profile_name} · ${overview.server_address || '未配置'}`
+                  : '尚未配置节点档案'}
+              </option>
+            ) : (
+              profiles.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name} · {p.server_addr}:{p.server_port}
+                </option>
+              ))
+            )}
+          </select>
+        </div>
+      </div>
+
+      <div className="wails-nodrag flex items-center gap-2 shrink-0">
+        <button
+          type="button"
+          onClick={onClickStatusPill}
+          className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer transition-opacity hover:opacity-90 ${tunnelMeta.pillClass}`}
+          title={overview?.state_message || tunnelMeta.heroTitle}
+        >
+          <span className={`w-1.5 h-1.5 rounded-full ${tunnelMeta.dotClass}`} />
+          <span>
+            {tunnelMeta.label}
+            {overview?.tunnel_state === 'connected' && overview.rtt_ms > 0
+              ? ` · ${overview.rtt_ms} ms`
+              : ''}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenOnboarding}
+          className="inline-flex items-center gap-1 text-xs px-2.5 py-1.5 rounded-lg btn-primary font-medium cursor-pointer"
+          title="30 秒极速接入新节点"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          <span>接入</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleTheme}
+          className="w-7 h-7 rounded-lg border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--secondary)] grid place-items-center text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer transition-colors"
+          title={resolvedTheme === 'dark' ? '切换至浅色主题' : '切换至深色主题'}
+          aria-label="切换主题"
+        >
+          {resolvedTheme === 'dark' ? (
+            <Sun className="w-3.5 h-3.5" />
+          ) : (
+            <Moon className="w-3.5 h-3.5" />
+          )}
+        </button>
+
+        <div className="flex items-center gap-0.5 pl-1.5 ml-0.5 border-l border-[var(--border)] text-[var(--muted-foreground)]">
+          <button
+            type="button"
+            onClick={() => windowMinimise()}
+            className="w-7 h-7 rounded-md grid place-items-center hover:bg-[var(--secondary)] hover:text-[var(--foreground)] cursor-pointer transition-colors"
+            title="最小化"
+            aria-label="最小化"
+          >
+            <Minus className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => windowToggleMaximise()}
+            className="w-7 h-7 rounded-md grid place-items-center hover:bg-[var(--secondary)] hover:text-[var(--foreground)] cursor-pointer transition-colors"
+            title="最大化 / 还原"
+            aria-label="最大化或还原"
+          >
+            <Square className="w-3 h-3" />
+          </button>
+          <button
+            type="button"
+            onClick={() => windowClose(closeToTray)}
+            className="w-7 h-7 rounded-md grid place-items-center hover:bg-[var(--error)] hover:text-white cursor-pointer transition-colors"
+            title={closeToTray ? '隐藏至系统托盘' : '退出程序'}
+            aria-label={closeToTray ? '隐藏至系统托盘' : '退出程序'}
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+    </header>
+  );
+}

@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
+    <assemblyIdentity
+        type="win32"
+        name="OpenNoFrp.Desktop"
+        version="0.1.0.0"
+        processorArchitecture="*"
+    />
+    <description>OpenNoFrp Desktop - Windows Client, Source-IP Diagnostics &amp; Temporary VPN</description>
+
+    <!-- Enable Windows Common Controls v6 visual styles for native dialogs and system tray -->
+    <dependency>
+        <dependentAssembly>
+            <assemblyIdentity
+                type="win32"
+                name="Microsoft.Windows.Common-Controls"
+                version="6.0.0.0"
+                processorArchitecture="*"
+                publicKeyToken="6595b64144ccf1df"
+                language="*"
+            />
+        </dependentAssembly>
+    </dependency>
+
+    <!--
+        Split-privilege design: GUI runs non-elevated (asInvoker) so Explorer drag-and-drop
+        and UAC-free HKCU tray autostart work seamlessly. Privileged operations (Wintun
+        transparent source-IP preservation, SCM service management, Temporary VPN) are
+        delegated to the elevated OpenNoFrpClient Windows service over a hardened Named Pipe
+        or invoked via on-demand UAC elevation when needed.
+    -->
+    <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+        <security>
+            <requestedPrivileges>
+                <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+            </requestedPrivileges>
+        </security>
+    </trustInfo>
+
+    <!-- Declare full Windows 10 / 11 (and legacy Windows 7/8/8.1) OS compatibility -->
+    <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+        <application>
+            <!-- Windows 10 and Windows 11 -->
+            <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+            <!-- Windows 8.1 -->
+            <supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}"/>
+            <!-- Windows 8 -->
+            <supportedOS Id="{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}"/>
+            <!-- Windows 7 -->
+            <supportedOS Id="{35138b9a-5d96-4fbd-8e2d-a2440225f93a}"/>
+        </application>
+    </compatibility>
+
+    <asmv3:application>
+        <asmv3:windowsSettings>
+            <!-- Fallback Per-Monitor DPI awareness for Windows 7 / 8.1 -->
+            <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+            <!-- Per-Monitor V2 DPI awareness for crisp WebView2 rendering on Windows 10 1703+ / Windows 11 -->
+            <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+            <!-- Force UTF-8 process code page on Windows 10 1903+ / Windows 11 -->
+            <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+            <!-- Allow paths longer than MAX_PATH (260 chars) for custom install/data directories -->
+            <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+        </asmv3:windowsSettings>
+    </asmv3:application>
+</assembly>

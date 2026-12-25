@@ -1,0 +1,39 @@
+# Build outputs & release artifacts
+/dist/
+/dist-ci/
+/dist-win-ci/
+/build/bin/
+*.exe
+*.zip
+*.msi
+*.syso
+*.bak
+*.out
+coverage.txt
+coverage.html
+
+# Runtime logs & local secrets/state
+*.log
+client_credentials.toml
+server-pin.toml
+opennofrp-vpn.json
+desktop-state.json
+vpn-leases.json
+
+# Frontend dependencies & compiled bundle
+frontend/node_modules/
+frontend/dist/*
+!frontend/dist/.gitkeep
+!frontend/dist/index.html
+frontend/.vite/
+
+# Environment & IDE files
+.env
+.env.local
+.env.*.local
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

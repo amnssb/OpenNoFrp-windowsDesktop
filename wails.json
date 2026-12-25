@@ -1,0 +1,19 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "OpenNoFrp-windowsDesktop",
+  "outputfilename": "opennofrp-desktop",
+  "frontend:install": "npm install",
+  "frontend:build": "npm run build",
+  "frontend:dev:watcher": "npm run dev",
+  "frontend:dev:serverUrl": "auto",
+  "author": {
+    "name": "OpenNoFrp Community"
+  },
+  "info": {
+    "companyName": "OpenNoFrp",
+    "productName": "OpenNoFrp Desktop",
+    "productVersion": "0.1.0",
+    "copyright": "Copyright (c) 2026 OpenNoFrp Contributors",
+    "comments": "OpenNoFrp Windows Desktop Client (Tunnel + Source-IP Diagnostics + Temp VPN)"
+  }
+}
