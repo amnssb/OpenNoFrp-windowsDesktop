@@ -203,7 +203,8 @@ OpenNoFrp-windowsDesktop/
 
 ---
 
-## 第三方组件与许可证声明
+## 许可证与第三方组件声明
 
+- **本项目许可证**：本项目采用 **[MIT + No Capture License (MITNC-1.1)](LICENSE)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.1`，Source-Available 源码可用许可证，条款源自 [`the-shop/mitnc`](https://github.com/the-shop/mitnc)）。
 - **Wintun**：本软件嵌入并随发布包分发由 **WireGuard LLC** 提供的预编译 `wintun.dll` 驱动二进制组件（仅通过官方 Permitted API 调用）。Wintun 受其预编译二进制许可证约束，完整许可条款随软件一同分发在 [`internal/core/wintunutil/assets/WINTUN-LICENSE.txt`](internal/core/wintunutil/assets/WINTUN-LICENSE.txt)（安装目录与便携版压缩包根目录均包含 `WINTUN-LICENSE.txt`）。
 - **上游协议与客户端核心**：兼容并基于 [`YearnstudioHorizon/OpenNoFrp`](https://github.com/YearnstudioHorizon/OpenNoFrp) 架构设计。
