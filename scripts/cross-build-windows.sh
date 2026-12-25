@@ -126,6 +126,7 @@ if [[ ! -f "${WINTUN_LICENSE}" ]]; then
 fi
 
 mkdir -p "${OUT_DIR}"
+OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 
 log "Building OpenNoFrp Desktop ${VERSION_TAG} (commit=${COMMIT}, date=${BUILD_DATE}, archs=${ARCHS})"
 

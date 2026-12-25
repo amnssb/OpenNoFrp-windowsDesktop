@@ -130,7 +130,7 @@ func TestReconcilerMetricsListRulesAndTrafficCallback(t *testing.T) {
 		r.ServeStream(context.Background(), protocol.StreamMetadata{
 			RuleID:     10,
 			Transport:  protocol.TransportTCP,
-			ClientAddr: net.ParseIP("198.51.100.5"),
+			ClientAddr: net.ParseIP("127.0.0.1"),
 			ClientPort: 45000,
 			Flags:      protocol.FlagDialAck,
 		}, stream)
@@ -163,10 +163,8 @@ func TestReconcilerMetricsListRulesAndTrafficCallback(t *testing.T) {
 	if cbIn.Load() != wantBytes || cbOut.Load() != wantBytes {
 		t.Fatalf("OnTraffic = (%d, %d), want (%d, %d)", cbIn.Load(), cbOut.Load(), wantBytes, wantBytes)
 	}
-	if runtime.GOOS != "windows" {
-		if m10.FallbackHits != 1 || m10.LastFallbackReason == "" {
-			t.Fatalf("expected fallback hit and reason on non-Windows: %+v", m10)
-		}
+	if m10.FallbackHits != 1 || m10.LastFallbackReason == "" {
+		t.Fatalf("expected fallback hit and reason for loopback visitor: %+v", m10)
 	}
 
 	// Trigger dial error on rule 20 (closed port) and check LastError.
