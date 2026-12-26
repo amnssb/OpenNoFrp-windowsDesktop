@@ -178,6 +178,7 @@ export const desktopAPI = {
   CheckUpdate: () => invoke<UpdateCheckInfo>('CheckUpdate'),
   ApplyUpdate: () => invoke<string>('ApplyUpdate'),
   RollbackUpdate: () => invoke<void>('RollbackUpdate'),
+  RestartApp: () => invoke<void>('RestartApp'),
 
   PanelTestConnection: (panelURL: string, token: string) =>
     invoke<PanelTestResult>('PanelTestConnection', panelURL, token),

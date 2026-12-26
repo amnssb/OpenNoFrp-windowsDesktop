@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { RefreshCw, WifiOff } from 'lucide-react';
+import { AlertTriangle, RefreshCw, WifiOff } from 'lucide-react';
 import type {
   DesktopPreferences,
   EnvDiagnosticsReport,
@@ -114,6 +114,7 @@ export function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [backendOffline, setBackendOffline] = useState(false);
+  const [restartingDaemon, setRestartingDaemon] = useState(false);
   const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
 
@@ -790,6 +791,21 @@ export function App() {
     setOverview((prev) => (prev ? { ...prev, service: svc } : prev));
   }, []);
 
+  const handleRestartDaemonService = useCallback(async () => {
+    setRestartingDaemon(true);
+    try {
+      await desktopAPI.ServiceAction('restart', '', '');
+      await refreshOverview();
+      const nextRules = (await desktopAPI.GetRules()) ?? [];
+      setRules(nextRules);
+      notify('success', '后台服务已重启');
+    } catch (err) {
+      notify('error', `重启后台服务失败: ${extractErrorMessage(err)}`);
+    } finally {
+      setRestartingDaemon(false);
+    }
+  }, [notify, refreshOverview]);
+
   const handleOnboardingApplied = useCallback(
     (nextOverview: OverviewStatus) => {
       setOverview(nextOverview);
@@ -906,6 +922,26 @@ export function App() {
                 <span>重试连接</span>
               </button>
             </div>
+          </div>
+        )}
+
+        {overview?.daemon_version_mismatch && (
+          <div className="shrink-0 px-4 py-2 bg-[var(--warning)]/15 border-b border-[var(--warning)]/30 text-xs flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-[var(--warning)]">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                后台服务版本 ({overview.daemon_version || '未知'}) 与客户端不一致，多配置并发等新功能需要重启后台服务
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={restartingDaemon}
+              onClick={() => void handleRestartDaemonService()}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md btn-secondary cursor-pointer shrink-0 disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3 h-3 ${restartingDaemon ? 'animate-spin' : ''}`} />
+              <span>{restartingDaemon ? '正在重启...' : '重启后台服务'}</span>
+            </button>
           </div>
         )}
 
@@ -1030,6 +1066,7 @@ export function App() {
 
         <OnboardingModal
           open={onboardingOpen}
+          serviceInstalled={overview?.service?.installed ?? false}
           onClose={() => setOnboardingOpen(false)}
           onApplied={handleOnboardingApplied}
           onNotify={notify}

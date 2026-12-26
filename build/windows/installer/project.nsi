@@ -311,7 +311,8 @@ Function .onInit
 
   ; Load previously configured DataDir if upgrading, else default to %ProgramData%\OpenNoFrp\client
   ReadRegStr $DataDir HKLM "${REG_APP_KEY}" "DataDir"
-  ${If} $DataDir == ""
+  ${If} $DataDir == "$$COMMONAPPDATA\OpenNoFrp\client"
+  ${OrIf} $DataDir == ""
     StrCpy $DataDir "$APPDATA\OpenNoFrp\client"
   ${EndIf}
 
@@ -526,7 +527,8 @@ Function un.onInit
   !insertmacro MUI_UNGETLANGUAGE
 
   ReadRegStr $DataDir HKLM "${REG_APP_KEY}" "DataDir"
-  ${If} $DataDir == ""
+  ${If} $DataDir == "$$COMMONAPPDATA\OpenNoFrp\client"
+  ${OrIf} $DataDir == ""
     StrCpy $DataDir "$APPDATA\OpenNoFrp\client"
   ${EndIf}
 FunctionEnd

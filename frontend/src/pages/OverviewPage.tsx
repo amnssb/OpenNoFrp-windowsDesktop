@@ -70,27 +70,43 @@ export function OverviewPage({
   onInspectRule,
 }: OverviewPageProps) {
   const trafficSamples = useTrafficSamples();
-  const [liveUptime, setLiveUptime] = useState<number>(overview?.uptime_seconds ?? 0);
+  const tunnels = overview?.tunnels ?? [];
+  const activeProfileId = overview?.active_profile_id;
+  const activeTunnel = activeProfileId
+    ? tunnels.find((t) => t.profile_id === activeProfileId)
+    : undefined;
+  const hasMultiTunnelData = Array.isArray(overview?.tunnels);
+  const heroTunnelState = hasMultiTunnelData
+    ? (activeTunnel?.tunnel_state ?? 'stopped')
+    : overview?.tunnel_state;
+  const heroStateMessage = hasMultiTunnelData
+    ? activeTunnel?.state_message
+    : overview?.state_message;
+  const heroUptimeSeconds = hasMultiTunnelData
+    ? (activeTunnel?.uptime_seconds ?? 0)
+    : (overview?.uptime_seconds ?? 0);
+
+  const [liveUptime, setLiveUptime] = useState<number>(heroUptimeSeconds);
 
   useEffect(() => {
-    setLiveUptime(overview?.uptime_seconds ?? 0);
-  }, [overview?.uptime_seconds, overview?.tunnel_state]);
+    setLiveUptime(heroUptimeSeconds);
+  }, [heroUptimeSeconds, heroTunnelState]);
 
   useEffect(() => {
-    if (overview?.tunnel_state !== 'connected') return;
+    if (heroTunnelState !== 'connected') return;
     const id = window.setInterval(() => {
       setLiveUptime((prev) => prev + 1);
     }, 1000);
     return () => window.clearInterval(id);
-  }, [overview?.tunnel_state]);
+  }, [heroTunnelState]);
 
-  const meta = tunnelStateMeta(overview?.tunnel_state);
+  const meta = tunnelStateMeta(heroTunnelState);
   const isRunning =
-    overview?.tunnel_state === 'connected' ||
-    overview?.tunnel_state === 'connecting' ||
-    overview?.tunnel_state === 'registering' ||
-    overview?.tunnel_state === 'reconnecting' ||
-    overview?.tunnel_state === 'tofu_pending';
+    heroTunnelState === 'connected' ||
+    heroTunnelState === 'connecting' ||
+    heroTunnelState === 'registering' ||
+    heroTunnelState === 'reconnecting' ||
+    heroTunnelState === 'tofu_pending';
   const isConfigured = Boolean(overview?.server_address);
 
   const capabilities = overview?.capabilities ?? [];
@@ -107,7 +123,6 @@ export function OverviewPage({
 
   const totalBytes = (overview?.total_bytes_in ?? 0) + (overview?.total_bytes_out ?? 0);
   const extraIssueCount = Math.max(0, issueRules.length - 4);
-  const tunnels = overview?.tunnels ?? [];
   const tunnelById = new Map<string, ProfileTunnelStatus>(
     tunnels.map((t) => [t.profile_id, t]),
   );
@@ -180,7 +195,7 @@ export function OverviewPage({
                 {[
                   overview?.client_id || overview?.active_profile_name || '未绑定档案',
                   overview?.server_address || '未配置服务端',
-                  overview?.tunnel_state === 'connected'
+                  heroTunnelState === 'connected'
                     ? `已持续在线 ${formatUptime(liveUptime)}`
                     : null,
                   overview?.wintun_ip ? `Wintun ${overview.wintun_ip}` : null,
@@ -249,15 +264,15 @@ export function OverviewPage({
           </div>
         </div>
 
-        {overview?.state_message && overview.tunnel_state !== 'connected' && (
+        {heroStateMessage && heroTunnelState !== 'connected' && (
           <div
             className={`rounded-lg px-3 py-2 text-xs mono break-all ${
-              overview.tunnel_state === 'error' || overview.tunnel_state === 'auth_failed'
+              heroTunnelState === 'error' || heroTunnelState === 'auth_failed'
                 ? 'pill-error'
                 : 'pill-warning'
             }`}
           >
-            {overview.state_message}
+            {heroStateMessage}
           </div>
         )}
       </div>

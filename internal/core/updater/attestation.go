@@ -129,12 +129,15 @@ func createSecureAttestationTempDir() (string, error) {
 			candidates = append(candidates, customDir)
 		}
 	}
+	// 优先使用系统临时目录 (遵循 TEMP/TMP 环境变量，避免写入受限或空间不足的系统盘)
+	if tmpDir := strings.TrimSpace(os.TempDir()); tmpDir != "" {
+		candidates = append(candidates, tmpDir)
+	}
 	if execPath, err := executablePath(); err == nil && execPath != "" {
 		if execDir := filepath.Dir(execPath); execDir != "" {
 			candidates = append(candidates, execDir)
 		}
 	}
-	// 最后回退至系统临时目录
 	candidates = append(candidates, "")
 	return createSecureTempDir(candidates, "opennofrp-attestation-*")
 }
@@ -189,7 +192,7 @@ func downloadMetadataFile(ctx context.Context, path, rawURL, mirror string) erro
 }
 
 func fetchVerifiedDigest(ctx context.Context, base, tag, asset string) (assetDigest, error) {
-	return fetchVerifiedDigestWithConfig(ctx, base, tag, asset, mirrorPrefix, ReleasePublicKeyHex, hasGHBinary(), resolveGHBinary())
+	return fetchVerifiedDigestWithConfig(ctx, base, tag, asset, configuredMirrorPrefix(), ReleasePublicKeyHex, hasGHBinary(), resolveGHBinary())
 }
 
 func fetchVerifiedDigestWithConfig(
@@ -204,56 +207,60 @@ func fetchVerifiedDigestWithConfig(
 	}
 	defer os.RemoveAll(dir)
 
-	manifestPath := filepath.Join(dir, releaseManifest)
-	if err := downloadMetadataFile(ctx, manifestPath, base+"/"+releaseManifest, mirror); err == nil {
-		bundlePath := filepath.Join(dir, releaseBundle)
-		if ghInstalled && downloadMetadataFile(ctx, bundlePath, base+"/"+releaseBundle, mirror) == nil {
-			verifyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(verifyCtx, ghBin, "attestation", "verify", manifestPath,
-				"--hostname", "github.com", "--repo", GitHubRepo, "--bundle", bundlePath,
-				"--signer-workflow", GitHubRepo+"/.github/workflows/release.yml",
-				"--source-ref", "refs/tags/"+tag, "--deny-self-hosted-runners")
-			cmd.Env = append(os.Environ(), "GH_PROMPT_DISABLED=1")
-			hideWindow(cmd)
-			if out, err := cmd.CombinedOutput(); err != nil {
-				return assetDigest{}, fmt.Errorf("release attestation verification failed: %w: %s", err, out)
+	// Fetch SHA256SUMS.txt first (matching release.yml); only fall back to release-manifest.txt on 404.
+	sumsPath := filepath.Join(dir, releaseSHA256Sum)
+	sumsErr := downloadMetadataFile(ctx, sumsPath, base+"/"+releaseSHA256Sum, mirror)
+	if sumsErr == nil {
+		sumsBytes, err := os.ReadFile(sumsPath)
+		if err != nil {
+			return assetDigest{}, err
+		}
+
+		if strings.TrimSpace(pubKeySpec) != "" {
+			sigPath := filepath.Join(dir, releaseSHA256Sig)
+			if err := downloadMetadataFile(ctx, sigPath, base+"/"+releaseSHA256Sig, mirror); err != nil {
+				return assetDigest{}, fmt.Errorf("fetch %s for Ed25519 verification: %w", releaseSHA256Sig, err)
+			}
+			sigBytes, err := os.ReadFile(sigPath)
+			if err != nil {
+				return assetDigest{}, err
+			}
+			if err := verifyEd25519Signature(pubKeySpec, sumsBytes, sigBytes); err != nil {
+				return assetDigest{}, err
 			}
 		}
 
-		f, err := os.Open(manifestPath)
-		if err != nil {
-			return assetDigest{}, err
-		}
-		defer f.Close()
-		return readAssetDigest(f, asset)
+		return readSHA256Sums(bytes.NewReader(sumsBytes), asset)
+	}
+	if !isHTTPNotFound(sumsErr) {
+		return assetDigest{}, fmt.Errorf("fetch release checksums (%s): %w", releaseSHA256Sum, sumsErr)
 	}
 
-	// Fallback to SHA256SUMS.txt (+ optional Ed25519 signature SHA256SUMS.txt.sig) when release-manifest.txt is absent.
-	sumsPath := filepath.Join(dir, releaseSHA256Sum)
-	if err := downloadMetadataFile(ctx, sumsPath, base+"/"+releaseSHA256Sum, mirror); err != nil {
-		return assetDigest{}, fmt.Errorf("fetch release checksums (%s or %s): %w", releaseManifest, releaseSHA256Sum, err)
+	manifestPath := filepath.Join(dir, releaseManifest)
+	if err := downloadMetadataFile(ctx, manifestPath, base+"/"+releaseManifest, mirror); err != nil {
+		return assetDigest{}, fmt.Errorf("fetch release checksums (%s or %s): %w", releaseSHA256Sum, releaseManifest, err)
 	}
-	sumsBytes, err := os.ReadFile(sumsPath)
+	bundlePath := filepath.Join(dir, releaseBundle)
+	if ghInstalled && downloadMetadataFile(ctx, bundlePath, base+"/"+releaseBundle, mirror) == nil {
+		verifyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(verifyCtx, ghBin, "attestation", "verify", manifestPath,
+			"--hostname", "github.com", "--repo", GitHubRepo, "--bundle", bundlePath,
+			"--signer-workflow", GitHubRepo+"/.github/workflows/release.yml",
+			"--source-ref", "refs/tags/"+tag, "--deny-self-hosted-runners")
+		cmd.Env = append(os.Environ(), "GH_PROMPT_DISABLED=1")
+		hideWindow(cmd)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return assetDigest{}, fmt.Errorf("release attestation verification failed: %w: %s", err, out)
+		}
+	}
+
+	f, err := os.Open(manifestPath)
 	if err != nil {
 		return assetDigest{}, err
 	}
-
-	if strings.TrimSpace(pubKeySpec) != "" {
-		sigPath := filepath.Join(dir, releaseSHA256Sig)
-		if err := downloadMetadataFile(ctx, sigPath, base+"/"+releaseSHA256Sig, mirror); err != nil {
-			return assetDigest{}, fmt.Errorf("fetch %s for Ed25519 verification: %w", releaseSHA256Sig, err)
-		}
-		sigBytes, err := os.ReadFile(sigPath)
-		if err != nil {
-			return assetDigest{}, err
-		}
-		if err := verifyEd25519Signature(pubKeySpec, sumsBytes, sigBytes); err != nil {
-			return assetDigest{}, err
-		}
-	}
-
-	return readSHA256Sums(bytes.NewReader(sumsBytes), asset)
+	defer f.Close()
+	return readAssetDigest(f, asset)
 }
 
 func parseEd25519PublicKey(spec string) (ed25519.PublicKey, error) {

@@ -189,6 +189,8 @@ export interface ProfileTunnelStatus {
 export interface OverviewStatus {
   runtime_mode: RuntimeMode;
   daemon_connected: boolean;
+  daemon_version?: string;
+  daemon_version_mismatch?: boolean;
   tunnel_state: TunnelState;
   state_message?: string;
   active_profile_id: string;

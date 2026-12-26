@@ -164,6 +164,9 @@ export function SettingsPage({
   const [confirmUpdateOpen, setConfirmUpdateOpen] = useState(false);
   const [applyingUpdate, setApplyingUpdate] = useState(false);
   const [rollingBack, setRollingBack] = useState(false);
+  const [pendingRestartApp, setPendingRestartApp] = useState(false);
+  const [restartPromptOpen, setRestartPromptOpen] = useState(false);
+  const [restartingApp, setRestartingApp] = useState(false);
 
   const selectedProfile = creatingNew
     ? null
@@ -432,7 +435,10 @@ export function SettingsPage({
     try {
       const msg = await desktopAPI.ApplyUpdate();
       setConfirmUpdateOpen(false);
-      onNotify('success', msg || '已触发版本更新流程');
+      await onCheckUpdate();
+      setPendingRestartApp(true);
+      setRestartPromptOpen(true);
+      onNotify('success', msg || '已应用更新，请重启客户端以启用新版本');
     } catch (err) {
       onNotify('error', `应用更新失败: ${extractErrorMessage(err)}`);
     } finally {
@@ -444,11 +450,24 @@ export function SettingsPage({
     setRollingBack(true);
     try {
       await desktopAPI.RollbackUpdate();
-      onNotify('success', '已触发回滚至上一版本');
+      await onCheckUpdate();
+      setPendingRestartApp(true);
+      setRestartPromptOpen(true);
+      onNotify('success', '已回滚至上一版本，请重启客户端以启用');
     } catch (err) {
       onNotify('error', `版本回滚失败: ${extractErrorMessage(err)}`);
     } finally {
       setRollingBack(false);
+    }
+  };
+
+  const handleRestartApp = async () => {
+    setRestartingApp(true);
+    try {
+      await desktopAPI.RestartApp();
+    } catch (err) {
+      onNotify('error', `重启客户端失败: ${extractErrorMessage(err)}`);
+      setRestartingApp(false);
     }
   };
 
@@ -495,9 +514,10 @@ export function SettingsPage({
             const tunnelEntry: ProfileTunnelStatus | undefined = overview?.tunnels?.find(
               (t) => t.profile_id === p.id,
             );
-            const effectiveState =
-              tunnelEntry?.tunnel_state ??
-              (isActive ? overview?.tunnel_state : undefined);
+            const hasMultiTunnelData = Array.isArray(overview?.tunnels);
+            const effectiveState = hasMultiTunnelData
+              ? (tunnelEntry?.tunnel_state ?? 'stopped')
+              : (isActive ? overview?.tunnel_state : 'stopped');
             const tMeta = tunnelStateMeta(effectiveState);
             const pRunning =
               effectiveState === 'connected' ||
@@ -1206,6 +1226,22 @@ export function SettingsPage({
                 </button>
               )}
 
+              {pendingRestartApp && (
+                <button
+                  type="button"
+                  disabled={restartingApp}
+                  onClick={() => void handleRestartApp()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg btn-primary font-medium cursor-pointer"
+                >
+                  {restartingApp ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  )}
+                  <span>{restartingApp ? '正在重启...' : '立即重启客户端'}</span>
+                </button>
+              )}
+
               {updateInfo?.release_url && (
                 <button
                   type="button"
@@ -1281,12 +1317,25 @@ export function SettingsPage({
       <ConfirmDialog
         open={confirmUpdateOpen}
         title="确认应用在线更新"
-        message={`即将下载并更新至版本 ${updateInfo?.latest_version || ''}，更新过程中控制隧道将短暂重启。是否立即开始？`}
+        message={`即将下载并更新至版本 ${updateInfo?.latest_version || ''}，更新过程中后台服务将自动重启，更新完成后可立即重启客户端以加载新版本。是否立即开始？`}
         confirmLabel="立即更新"
         variant="info"
         busy={applyingUpdate}
         onConfirm={handleConfirmApplyUpdate}
         onCancel={() => setConfirmUpdateOpen(false)}
+      />
+
+      {/* Restart App after Update/Rollback ConfirmDialog */}
+      <ConfirmDialog
+        open={restartPromptOpen}
+        title="更新操作已完成"
+        message="新版本文件已准备就绪，后台服务已同步更新。是否立即重启客户端以加载新版本界面？"
+        confirmLabel="立即重启客户端"
+        cancelLabel="稍后手动重启"
+        variant="info"
+        busy={restartingApp}
+        onConfirm={handleRestartApp}
+        onCancel={() => setRestartPromptOpen(false)}
       />
     </div>
   );

@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -180,4 +182,164 @@ func TestDownloadAssetToFileFallback(t *testing.T) {
 			t.Fatalf("got %q, want %q", string(content), string(mirrorContent))
 		}
 	})
+
+	t.Run("http 404 does not trigger mirror fallback", func(t *testing.T) {
+		directSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.NotFound(w, r)
+		}))
+		defer directSrv.Close()
+
+		var mirrorHits atomic.Int32
+		mirrorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mirrorHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("should-not-be-used"))
+		}))
+		defer mirrorSrv.Close()
+
+		tmpFile, err := os.CreateTemp("", "updater-test-404-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove(tmpFile.Name())
+		defer tmpFile.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		err = downloadAssetToFile(ctx, tmpFile, directSrv.URL+"/missing", mirrorSrv.URL+"/")
+		if !isHTTPNotFound(err) {
+			t.Fatalf("expected 404 error, got %v", err)
+		}
+		if hits := mirrorHits.Load(); hits != 0 {
+			t.Fatalf("mirror was hit %d times on 404, want 0", hits)
+		}
+	})
+}
+
+func TestResolveWindowsProxyURLAndOverride(t *testing.T) {
+	httpsTarget, _ := url.Parse("https://api.github.com/repos/amnssb/OpenNoFrp-windowsDesktop/releases/latest")
+	httpTarget, _ := url.Parse("http://example.com/file")
+	localTarget, _ := url.Parse("http://localhost:8080/health")
+	loopbackTarget, _ := url.Parse("https://127.0.0.1:9000/test")
+	intranetTarget, _ := url.Parse("http://intranet/api")
+
+	t.Run("single host proxy", func(t *testing.T) {
+		got, err := resolveWindowsProxyURL(httpsTarget, "127.0.0.1:7897", "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got == nil || got.String() != "http://127.0.0.1:7897" {
+			t.Fatalf("got %v, want http://127.0.0.1:7897", got)
+		}
+
+		got2, err := resolveWindowsProxyURL(httpsTarget, "http://127.0.0.1:7897", "")
+		if err != nil || got2 == nil || got2.String() != "http://127.0.0.1:7897" {
+			t.Fatalf("got %v, err=%v", got2, err)
+		}
+	})
+
+	t.Run("scheme mapped proxy", func(t *testing.T) {
+		spec := "http=1.2.3.4:80;https=127.0.0.1:7897"
+		gotHTTPS, err := resolveWindowsProxyURL(httpsTarget, spec, "")
+		if err != nil || gotHTTPS == nil || gotHTTPS.String() != "http://127.0.0.1:7897" {
+			t.Fatalf("https got %v (err=%v), want http://127.0.0.1:7897", gotHTTPS, err)
+		}
+		gotHTTP, err := resolveWindowsProxyURL(httpTarget, spec, "")
+		if err != nil || gotHTTP == nil || gotHTTP.String() != "http://1.2.3.4:80" {
+			t.Fatalf("http got %v (err=%v), want http://1.2.3.4:80", gotHTTP, err)
+		}
+	})
+
+	t.Run("ProxyOverride local and loopback bypass", func(t *testing.T) {
+		override := "<local>;127.0.0.1;*.internal.corp"
+		for _, u := range []*url.URL{localTarget, loopbackTarget, intranetTarget} {
+			got, err := resolveWindowsProxyURL(u, "127.0.0.1:7897", override)
+			if err != nil {
+				t.Fatalf("unexpected error for %s: %v", u, err)
+			}
+			if got != nil {
+				t.Fatalf("expected bypass (nil) for %s, got %v", u, got)
+			}
+		}
+		wildTarget, _ := url.Parse("https://api.internal.corp/v1")
+		if got, err := resolveWindowsProxyURL(wildTarget, "127.0.0.1:7897", override); err != nil || got != nil {
+			t.Fatalf("expected wildcard bypass for %s, got %v (err=%v)", wildTarget, got, err)
+		}
+		if got, err := resolveWindowsProxyURL(httpsTarget, "127.0.0.1:7897", override); err != nil || got == nil {
+			t.Fatalf("expected proxy for %s, got %v (err=%v)", httpsTarget, got, err)
+		}
+	})
+
+	t.Run("systemProxyFunc prefers env over windows registry", func(t *testing.T) {
+		oldReader := windowsProxyConfigReader
+		oldEnvProxy := envProxyFunc
+		windowsProxyConfigReader = func() (bool, string, string) {
+			return true, "127.0.0.1:7897", ""
+		}
+		envProxyFunc = func(req *http.Request) (*url.URL, error) {
+			return url.Parse("http://10.0.0.2:3128")
+		}
+		defer func() {
+			windowsProxyConfigReader = oldReader
+			envProxyFunc = oldEnvProxy
+		}()
+
+		req, _ := http.NewRequest(http.MethodGet, httpsTarget.String(), nil)
+		got, err := systemProxyFunc(req)
+		if err != nil || got == nil || got.String() != "http://10.0.0.2:3128" {
+			t.Fatalf("got %v (err=%v), want http://10.0.0.2:3128", got, err)
+		}
+	})
+}
+
+func TestFetchLatestRelease_403FallbackToWebRedirect(t *testing.T) {
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "API rate limit exceeded", http.StatusForbidden)
+	}))
+	defer apiSrv.Close()
+
+	var webBase string
+	webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/"+GitHubRepo+"/releases/latest" {
+			http.Redirect(w, r, webBase+"/"+GitHubRepo+"/releases/tag/v1.9.0", http.StatusFound)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer webSrv.Close()
+	webBase = webSrv.URL
+
+	oldAPI, oldWeb := githubAPIBaseURL, githubWebBaseURL
+	oldReader := windowsProxyConfigReader
+	githubAPIBaseURL = apiSrv.URL
+	githubWebBaseURL = webSrv.URL
+	windowsProxyConfigReader = func() (bool, string, string) { return false, "", "" }
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("HTTPS_PROXY", "")
+	defer func() {
+		githubAPIBaseURL = oldAPI
+		githubWebBaseURL = oldWeb
+		windowsProxyConfigReader = oldReader
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	rel, err := fetchLatestRelease(ctx)
+	if err != nil {
+		t.Fatalf("fetchLatestRelease failed: %v", err)
+	}
+	if rel.TagName != "v1.9.0" {
+		t.Fatalf("TagName = %q, want v1.9.0", rel.TagName)
+	}
+	wantHTML := webSrv.URL + "/" + GitHubRepo + "/releases/tag/v1.9.0"
+	if rel.HTMLURL != wantHTML {
+		t.Fatalf("HTMLURL = %q, want %q", rel.HTMLURL, wantHTML)
+	}
+	var info UpdateInfo
+	dlURL := info.FindMatchingAsset("opennofrp-desktop", rel.Assets)
+	if dlURL == "" || !bytes.Contains([]byte(dlURL), []byte("/releases/download/v1.9.0/")) {
+		t.Fatalf("unexpected desktop asset URL: %q", dlURL)
+	}
 }

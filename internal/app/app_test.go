@@ -21,6 +21,7 @@ import (
 	"opennofrp-windowsdesktop/internal/core/config"
 	"opennofrp-windowsdesktop/internal/core/protocol"
 	"opennofrp-windowsdesktop/internal/core/tempvpn"
+	"opennofrp-windowsdesktop/internal/core/version"
 	"opennofrp-windowsdesktop/internal/platform"
 )
 
@@ -799,6 +800,7 @@ func TestApp_AllBridgeMethodsBound(t *testing.T) {
 		"CheckUpdate":            0,
 		"ApplyUpdate":            0,
 		"RollbackUpdate":         0,
+		"RestartApp":             0,
 		"PanelTestConnection":    2,
 		"PanelListClients":       0,
 		"PanelListRules":         1,
@@ -807,8 +809,8 @@ func TestApp_AllBridgeMethodsBound(t *testing.T) {
 		"PanelSetRuleEnabled":    2,
 		"PanelDeleteRule":        1,
 	}
-	if len(expected) != 51 {
-		t.Fatalf("expected map size = %d, want 51", len(expected))
+	if len(expected) != 52 {
+		t.Fatalf("expected map size = %d, want 52", len(expected))
 	}
 
 	appType := reflect.TypeOf((*App)(nil))
@@ -901,6 +903,270 @@ func TestLocalIPC_MultiProfileStartStopAndPersistence(t *testing.T) {
 	active, err = proxy.GetActiveProfiles(ctx)
 	if err != nil || len(active) != 0 {
 		t.Fatalf("GetActiveProfiles after StopTunnel = (%+v, %v), want 0", active, err)
+	}
+}
+
+type testOnboardingSvcMgr struct {
+	installed    bool
+	state        platform.ServiceState
+	elevated     bool
+	installCalls int
+	startCalls   int
+	lastInstall  platform.ServiceInstallOptions
+}
+
+func (m *testOnboardingSvcMgr) Status(name string) (platform.ServiceStatus, error) {
+	return platform.ServiceStatus{
+		Name:      name,
+		Installed: m.installed,
+		State:     m.state,
+	}, nil
+}
+
+func (m *testOnboardingSvcMgr) Install(opts platform.ServiceInstallOptions) (bool, error) {
+	m.installCalls++
+	m.lastInstall = opts
+	m.installed = true
+	return true, nil
+}
+
+func (m *testOnboardingSvcMgr) Uninstall(string) error { return nil }
+func (m *testOnboardingSvcMgr) Start(string) error {
+	m.startCalls++
+	m.state = platform.ServiceStateRunning
+	return nil
+}
+func (m *testOnboardingSvcMgr) Stop(string) error    { m.state = platform.ServiceStateStopped; return nil }
+func (m *testOnboardingSvcMgr) Restart(string) error { return nil }
+func (m *testOnboardingSvcMgr) IsElevated() bool     { return m.elevated }
+func (m *testOnboardingSvcMgr) RunElevated(string, []string) error {
+	m.startCalls++
+	m.state = platform.ServiceStateRunning
+	return nil
+}
+func (m *testOnboardingSvcMgr) GetAutoStart(string) (bool, error)                  { return false, nil }
+func (m *testOnboardingSvcMgr) SetAutoStart(string, string, string, bool) error    { return nil }
+func (m *testOnboardingSvcMgr) OpenFolder(string) error                            { return nil }
+func (m *testOnboardingSvcMgr) OpenURL(string) error                               { return nil }
+
+func TestApp_ServiceModeMultiProfileFocusAndConcurrentStart(t *testing.T) {
+	var ipcAddr string
+	if runtime.GOOS == "windows" {
+		ipcAddr = fmt.Sprintf(`\\.\pipe\opennofrp-app-multiprof-%d`, time.Now().UnixNano())
+	} else {
+		ipcAddr = filepath.Join(t.TempDir(), "daemon.sock")
+	}
+
+	stateDir := t.TempDir()
+	daemonEngine := NewEngine(EngineOptions{DefaultMode: RuntimeModeService})
+	defer daemonEngine.Close()
+
+	ln, err := platform.ListenLocalIPC(ipcAddr)
+	if err != nil {
+		t.Fatalf("ListenLocalIPC: %v", err)
+	}
+	srv := &http.Server{
+		Handler: NewLocalIPCServerWithOptions(daemonEngine, platform.NewServiceManager(), LocalIPCServerOptions{
+			AllowedStateDir: stateDir,
+		}),
+	}
+	serveErrCh := make(chan error, 1)
+	go func() { serveErrCh <- srv.Serve(ln) }()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		<-serveErrCh
+	}()
+
+	// Mock Panel API returning rule id=1 for client-a.
+	panelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/v1/clients/client-a/rules":
+			_, _ = w.Write([]byte(`{"ok":true,"rules":[{"id":1,"client_id":"client-a","name":"Rule A","protocol":"tcp","local_ip":"127.0.0.1","local_port":8080,"remote_port":18080,"enabled":true}]}`))
+		case r.URL.Path == "/api/v1/stats":
+			_, _ = w.Write([]byte(`{"ok":true,"rules":{"1":{"active_conns":0,"total_conns":0,"bytes_in":0,"bytes_out":0}}}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer panelSrv.Close()
+
+	storeDir := t.TempDir()
+	appInst, err := NewApp(AppOptions{
+		StoreDir:   storeDir,
+		IPCAddr:    ipcAddr,
+		HTTPClient: panelSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewApp: %v", err)
+	}
+	defer appInst.Shutdown(context.Background())
+
+	// Seed two profiles: prof_a (with Panel) and prof_b.
+	profA, err := appInst.SaveProfile(ProfileUpdateRequest{
+		ID:          "prof_a",
+		Name:        "Server A",
+		ServerAddr:  "127.0.0.1",
+		ServerPort:  1,
+		Token:       "onfr_a",
+		Fingerprint: testValidFingerprint,
+		PanelURL:    panelSrv.URL,
+		PanelAPIToken: "panel_tok_a",
+	})
+	if err != nil {
+		t.Fatalf("SaveProfile prof_a: %v", err)
+	}
+	profB, err := appInst.SaveProfile(ProfileUpdateRequest{
+		ID:          "prof_b",
+		Name:        "Server B",
+		ServerAddr:  "127.0.0.1",
+		ServerPort:  2,
+		Token:       "onfr_b",
+		Fingerprint: testValidFingerprint,
+	})
+	if err != nil {
+		t.Fatalf("SaveProfile prof_b: %v", err)
+	}
+
+	// Connect to daemon first (recording daemon's version), then simulate a mismatched GUI version.
+	appInst.refreshDaemonConnection(context.Background())
+	if !appInst.isDaemonConnected() {
+		t.Fatalf("expected appInst to connect to daemon IPC")
+	}
+	prevVersion := version.Version
+	version.Version = "v9.9.9"
+	defer func() { version.Version = prevVersion }()
+
+	// 1. Start prof_a -> ActivateProfile("prof_b") -> verify focus stays on prof_b -> start prof_b.
+	if err := appInst.StartProfileTunnel(profA.ID); err != nil {
+		t.Fatalf("StartProfileTunnel(prof_a): %v", err)
+	}
+	ov, err := appInst.ActivateProfile(profB.ID)
+	if err != nil {
+		t.Fatalf("ActivateProfile(prof_b): %v", err)
+	}
+	if ov.ActiveProfileID != "prof_b" {
+		t.Fatalf("ov.ActiveProfileID = %q, want %q (focus clobbered!)", ov.ActiveProfileID, "prof_b")
+	}
+	if ov.DaemonVersion == "" || !ov.DaemonVersionMismatch {
+		t.Fatalf("expected DaemonVersion=%q and DaemonVersionMismatch=true, got mismatch=%v", ov.DaemonVersion, ov.DaemonVersionMismatch)
+	}
+
+	if err := appInst.StartProfileTunnel(profB.ID); err != nil {
+		t.Fatalf("StartProfileTunnel(prof_b): %v", err)
+	}
+	ov, err = appInst.GetOverview()
+	if err != nil {
+		t.Fatalf("GetOverview: %v", err)
+	}
+	if len(ov.Tunnels) != 2 {
+		t.Fatalf("len(ov.Tunnels) = %d, want 2", len(ov.Tunnels))
+	}
+	rawPersist, err := os.ReadFile(filepath.Join(stateDir, "active-profiles.json"))
+	if err != nil || !strings.Contains(string(rawPersist), "prof_a") || !strings.Contains(string(rawPersist), "prof_b") {
+		t.Fatalf("active-profiles.json missing prof_a/prof_b: %q (%v)", string(rawPersist), err)
+	}
+
+	// 2. PanelListRules must not collide on rule id=1 across prof_a and prof_b.
+	if _, err := appInst.ActivateProfile(profA.ID); err != nil {
+		t.Fatalf("ActivateProfile(prof_a): %v", err)
+	}
+	daemonEngine.mu.RLock()
+	instA := daemonEngine.tunnels["prof_a"]
+	instB := daemonEngine.tunnels["prof_b"]
+	daemonEngine.mu.RUnlock()
+	if instA == nil || instB == nil || instA.reconciler == nil || instB.reconciler == nil {
+		t.Fatalf("expected both tunnel instances and reconcilers in daemonEngine")
+	}
+	daemonEngine.mu.Lock()
+	instA.clientID = "client-a"
+	instB.clientID = "client-b"
+	daemonEngine.mu.Unlock()
+	instA.reconciler.Apply([]protocol.Rule{{
+		ID:               1,
+		Name:             "Rule A",
+		Protocol:         "tcp",
+		LocalIP:          "127.0.0.1",
+		LocalPort:        8080,
+		RemotePort:       18080,
+		PreserveSourceIP: true,
+	}})
+	instB.reconciler.Apply([]protocol.Rule{{
+		ID:               1,
+		Name:             "Rule B",
+		Protocol:         "tcp",
+		LocalIP:          "127.0.0.1",
+		LocalPort:        9090,
+		RemotePort:       19090,
+		PreserveSourceIP: false,
+	}})
+
+	panelRules, err := appInst.PanelListRules("client-a")
+	if err != nil {
+		t.Fatalf("PanelListRules: %v", err)
+	}
+	if len(panelRules) != 1 || !panelRules[0].Diagnostic.PreserveRequired {
+		t.Fatalf("PanelListRules got %+v, want Diagnostic.PreserveRequired=true from prof_a (not overwritten by prof_b)", panelRules)
+	}
+
+	// 3. Stale server-pin.toml gets deleted when server addr/port changes on IPC /local/v1/tunnel/start.
+	pinPath := filepath.Join(stateDir, "profiles", "prof_a", "server-pin.toml")
+	if err := os.WriteFile(pinPath, []byte("fingerprint = \"SHA256:old\"\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile server-pin.toml: %v", err)
+	}
+	updatedTOML := fmt.Sprintf("[server]\naddr = \"127.0.0.2\"\nport = 17001\ntoken = \"onfr_a\"\nfingerprint = %q\n", testValidFingerprint)
+	if err := appInst.ipcProxy.StartProfileTunnel(context.Background(), "prof_a", "Server A", updatedTOML); err != nil {
+		t.Fatalf("StartProfileTunnel updated server: %v", err)
+	}
+	if _, statErr := os.Stat(pinPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected stale server-pin.toml to be deleted on server addr/port change, stat err=%v", statErr)
+	}
+
+	// 4. ApplyOnboarding (installAndStartServiceForProfile) must NOT overwrite an already-installed service.
+	mockSvc := &testOnboardingSvcMgr{installed: true, state: platform.ServiceStateStopped, elevated: true}
+	onboardApp, err := NewApp(AppOptions{
+		StoreDir: t.TempDir(),
+		SvcMgr:   mockSvc,
+	})
+	if err != nil {
+		t.Fatalf("NewApp(onboardApp): %v", err)
+	}
+	defer onboardApp.Shutdown(context.Background())
+
+	if err := onboardApp.installAndStartServiceForProfile(Profile{
+		ID:         "prof_c",
+		ConfigPath: filepath.Join(onboardApp.store.baseDir, "profiles", "prof_c", "client.toml"),
+		StateDir:   filepath.Join(onboardApp.store.baseDir, "profiles", "prof_c"),
+	}); err != nil {
+		t.Fatalf("installAndStartServiceForProfile(already installed): %v", err)
+	}
+	if mockSvc.installCalls != 0 || mockSvc.startCalls != 1 {
+		t.Fatalf("already-installed service: installCalls=%d (want 0), startCalls=%d (want 1)", mockSvc.installCalls, mockSvc.startCalls)
+	}
+
+	// When NOT installed yet, install uses shared root data directory (store.baseDir), never profiles/<id>.
+	mockSvc2 := &testOnboardingSvcMgr{installed: false, state: platform.ServiceStateStopped, elevated: true}
+	onboardStoreDir := t.TempDir()
+	onboardApp2, err := NewApp(AppOptions{
+		StoreDir: onboardStoreDir,
+		SvcMgr:   mockSvc2,
+	})
+	if err != nil {
+		t.Fatalf("NewApp(onboardApp2): %v", err)
+	}
+	defer onboardApp2.Shutdown(context.Background())
+
+	if err := onboardApp2.installAndStartServiceForProfile(Profile{
+		ID:         "prof_d",
+		ConfigPath: filepath.Join(onboardStoreDir, "profiles", "prof_d", "client.toml"),
+		StateDir:   filepath.Join(onboardStoreDir, "profiles", "prof_d"),
+	}); err != nil {
+		t.Fatalf("installAndStartServiceForProfile(fresh install): %v", err)
+	}
+	if mockSvc2.installCalls != 1 || mockSvc2.lastInstall.StateDir != onboardStoreDir {
+		t.Fatalf("fresh install: installCalls=%d (want 1), StateDir=%q (want %q)", mockSvc2.installCalls, mockSvc2.lastInstall.StateDir, onboardStoreDir)
 	}
 }
 

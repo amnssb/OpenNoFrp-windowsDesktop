@@ -36,7 +36,7 @@ import {
   healthMeta,
 } from '../lib/format';
 import { ConfirmDialog } from '../components/ConfirmDialog';
-import { RuleDiagDrawer } from '../components/RuleDiagDrawer';
+import { RuleDiagDrawer, resolvePublicEndpoint } from '../components/RuleDiagDrawer';
 import { RuleEditorModal } from '../components/RuleEditorModal';
 
 function ruleCompositeKey(rule: RuleView): string {
@@ -382,21 +382,45 @@ export function RulesPage({
   };
 
   const handleQuickPortTest = async (rule: RuleView) => {
+    if (rule.protocol === 'udp') {
+      onNotify('info', '纯 UDP 规则不支持 TCP 延迟探测，请在诊断详情检查隧道 RTT 与本地监听');
+      return;
+    }
+    const pub = resolvePublicEndpoint(rule, overview?.server_address);
+    if (!pub) {
+      onNotify('warning', '未能解析该规则的公网服务器地址');
+      return;
+    }
+
     const key = ruleCompositeKey(rule);
     setTestingRuleKey(key);
     try {
-      const host = rule.local_ip || '127.0.0.1';
-      const res = await desktopAPI.TestLocalPort(host, rule.local_port);
+      const res = await desktopAPI.TestLocalPort(pub.host, pub.port);
       if (res.reachable) {
-        onNotify('success', `本机 ${host}:${rule.local_port} 可达 (${res.latency_ms} ms)`);
+        onNotify('success', `公网 ${pub.host}:${pub.port} 可达 (${res.latency_ms} ms)`);
       } else {
-        onNotify(
-          'warning',
-          `本机 ${host}:${rule.local_port} 不可达: ${res.error || '端口未响应'}`,
-        );
+        const localHost = rule.local_ip || '127.0.0.1';
+        let localReachable = false;
+        try {
+          const localRes = await desktopAPI.TestLocalPort(localHost, rule.local_port);
+          localReachable = localRes.reachable;
+        } catch {
+          localReachable = false;
+        }
+        if (localReachable) {
+          onNotify(
+            'warning',
+            `公网 ${pub.host}:${pub.port} 不可达（本机 :${rule.local_port} 正常，请检查服务端防火墙或规则状态）`,
+          );
+        } else {
+          onNotify(
+            'warning',
+            `公网 ${pub.host}:${pub.port} 不可达（本机 ${localHost}:${rule.local_port} 未监听）`,
+          );
+        }
       }
     } catch (err) {
-      onNotify('error', `端口测试失败: ${extractErrorMessage(err)}`);
+      onNotify('error', `公网连通性测试失败: ${extractErrorMessage(err)}`);
     } finally {
       setTestingRuleKey(null);
     }
@@ -666,6 +690,9 @@ export function RulesPage({
                   const effectiveServer = rule.server_address || overview?.server_address;
                   const publicEndpoint = formatRemoteEndpoint(rule, effectiveServer);
                   const openURL = getRuleOpenURL(rule, effectiveServer);
+                  const canMutateRow =
+                    canMutatePanel &&
+                    (scope !== 'local' || !rule.profile_id || rule.profile_id === activeProfile?.id);
 
                   return (
                     <tr
@@ -758,8 +785,8 @@ export function RulesPage({
                               disabled={testing}
                               onClick={() => void handleQuickPortTest(rule)}
                               className="p-1.5 rounded-md btn-secondary cursor-pointer"
-                              title="测试本机端口连通性"
-                              aria-label="测试本机端口连通性"
+                              title="测试公网入口连通性与延迟"
+                              aria-label="测试公网入口连通性与延迟"
                             >
                               {testing ? (
                                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -769,7 +796,7 @@ export function RulesPage({
                             </button>
                           )}
 
-                          {canMutatePanel && (
+                          {canMutateRow && (
                             <>
                               <button
                                 type="button"
@@ -834,6 +861,7 @@ export function RulesPage({
       {/* Diagnostic Drawer */}
       <RuleDiagDrawer
         rule={drawerRule}
+        serverAddress={overview?.server_address}
         refreshing={refreshingDiag}
         isRemoteNode={isRemoteNode}
         onClose={() => setDrawerRuleKey(null)}

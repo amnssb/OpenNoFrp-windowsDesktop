@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,9 +27,175 @@ const (
 
 	WindowsClientServiceName = "OpenNoFrpClient"
 	WindowsServerServiceName = "OpenNoFrpServer"
-
-	mirrorPrefix = "https://mirror.yearnstudio.cn/"
 )
+
+var (
+	githubAPIBaseURL         = "https://api.github.com"
+	githubWebBaseURL         = "https://github.com"
+	envProxyFunc             = http.ProxyFromEnvironment
+	windowsProxyConfigReader = readWindowsProxyConfig
+)
+
+func configuredMirrorPrefix() string {
+	return strings.TrimSpace(os.Getenv("OPENNOFRP_UPDATE_MIRROR"))
+}
+
+func systemProxyFunc(req *http.Request) (*url.URL, error) {
+	if req == nil || req.URL == nil {
+		return nil, nil
+	}
+	if u, err := envProxyFunc(req); err != nil || u != nil {
+		return u, err
+	}
+	enabled, proxyServer, proxyOverride := windowsProxyConfigReader()
+	if !enabled || strings.TrimSpace(proxyServer) == "" {
+		return nil, nil
+	}
+	return resolveWindowsProxyURL(req.URL, proxyServer, proxyOverride)
+}
+
+func resolveWindowsProxyURL(target *url.URL, proxyServer, proxyOverride string) (*url.URL, error) {
+	if target == nil {
+		return nil, nil
+	}
+	if shouldBypassProxy(target.Hostname(), proxyOverride) {
+		return nil, nil
+	}
+	proxyServer = strings.TrimSpace(proxyServer)
+	if proxyServer == "" {
+		return nil, nil
+	}
+
+	var rawProxy string
+	defaultScheme := "http"
+	if strings.Contains(proxyServer, "=") {
+		byScheme := make(map[string]string)
+		for _, entry := range strings.Split(proxyServer, ";") {
+			entry = strings.TrimSpace(entry)
+			if entry == "" {
+				continue
+			}
+			k, v, ok := strings.Cut(entry, "=")
+			if !ok {
+				continue
+			}
+			k = strings.ToLower(strings.TrimSpace(k))
+			v = strings.TrimSpace(v)
+			if k != "" && v != "" {
+				byScheme[k] = v
+			}
+		}
+		scheme := strings.ToLower(target.Scheme)
+		if v, ok := byScheme[scheme]; ok {
+			rawProxy = v
+		} else if v, ok := byScheme["socks"]; ok {
+			rawProxy = v
+			defaultScheme = "socks5"
+		}
+	} else {
+		rawProxy = proxyServer
+	}
+
+	rawProxy = strings.TrimSpace(rawProxy)
+	if rawProxy == "" {
+		return nil, nil
+	}
+	if !strings.Contains(rawProxy, "://") {
+		rawProxy = defaultScheme + "://" + rawProxy
+	}
+	return url.Parse(rawProxy)
+}
+
+func shouldBypassProxy(host, proxyOverride string) bool {
+	if host == "" || strings.TrimSpace(proxyOverride) == "" {
+		return false
+	}
+	host = strings.Trim(host, "[]")
+	for _, entry := range strings.Split(proxyOverride, ";") {
+		pattern := strings.TrimSpace(entry)
+		if pattern == "" {
+			continue
+		}
+		if strings.EqualFold(pattern, "<local>") {
+			if !strings.Contains(host, ".") || strings.EqualFold(host, "localhost") {
+				return true
+			}
+			if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+				return true
+			}
+			continue
+		}
+		if matchProxyOverridePattern(host, pattern) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchProxyOverridePattern(host, pattern string) bool {
+	pattern = strings.TrimSpace(pattern)
+	if idx := strings.Index(pattern, "://"); idx != -1 {
+		pattern = pattern[idx+3:]
+	}
+	if h, _, err := net.SplitHostPort(pattern); err == nil {
+		pattern = h
+	}
+	pattern = strings.Trim(pattern, "[]")
+	if pattern == "" {
+		return false
+	}
+	if !strings.Contains(pattern, "*") {
+		return strings.EqualFold(host, pattern)
+	}
+	parts := strings.Split(strings.ToLower(pattern), "*")
+	lowerHost := strings.ToLower(host)
+	if !strings.HasPrefix(lowerHost, parts[0]) {
+		return false
+	}
+	rest := lowerHost[len(parts[0]):]
+	for i := 1; i < len(parts)-1; i++ {
+		if parts[i] == "" {
+			continue
+		}
+		idx := strings.Index(rest, parts[i])
+		if idx < 0 {
+			return false
+		}
+		rest = rest[idx+len(parts[i]):]
+	}
+	return strings.HasSuffix(rest, parts[len(parts)-1])
+}
+
+func hasProxyForURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	proxyURL, err := systemProxyFunc(&http.Request{URL: u})
+	return err == nil && proxyURL != nil
+}
+
+func newHTTPClient(timeout time.Duration, useSystemProxy bool) *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   12 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	tr := &http.Transport{
+		DialContext:           dialer.DialContext,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          10,
+		IdleConnTimeout:       30 * time.Second,
+	}
+	if useSystemProxy {
+		tr.Proxy = systemProxyFunc
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+	}
+}
 
 // WindowsServiceName returns the standard Windows SCM service name for the
 // given OpenNoFrp component, or "" if the component does not map to a managed
@@ -74,33 +242,9 @@ type UpdateInfo struct {
 
 // CheckUpdate 查询 GitHub API 获取最新版本信息
 func CheckUpdate(ctx context.Context, currentVersion string) (*UpdateInfo, error) {
-	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", GitHubRepo)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+	rel, err := fetchLatestRelease(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("updater: 创建请求失败: %w", err)
-	}
-
-	req.Header.Set("User-Agent", "OpenNoFrp-Updater/"+version.Version)
-	req.Header.Set("Accept", "application/vnd.github.v3+json")
-
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("updater: 请求 GitHub API 失败: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("updater: 尚未找到任何已发布的 Release")
-	}
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("updater: GitHub API 返回错误状态码 %d: %s", resp.StatusCode, string(body))
-	}
-
-	var rel GitHubRelease
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&rel); err != nil {
-		return nil, fmt.Errorf("updater: 解析 Release JSON 失败: %w", err)
+		return nil, err
 	}
 
 	latestTag := strings.TrimSpace(rel.TagName)
@@ -116,6 +260,142 @@ func CheckUpdate(ctx context.Context, currentVersion string) (*UpdateInfo, error
 	}
 
 	return info, nil
+}
+
+func fetchLatestRelease(ctx context.Context) (*GitHubRelease, error) {
+	apiURL := fmt.Sprintf("%s/repos/%s/releases/latest", githubAPIBaseURL, GitHubRepo)
+
+	tryAPI := func(useProxy bool) (*GitHubRelease, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+		if err != nil {
+			return nil, fmt.Errorf("updater: 创建请求失败: %w", err)
+		}
+		req.Header.Set("User-Agent", "OpenNoFrp-Updater/"+version.Version)
+		req.Header.Set("Accept", "application/vnd.github.v3+json")
+
+		client := newHTTPClient(15*time.Second, useProxy)
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("updater: 请求 GitHub API 失败: %w", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, &httpStatusError{StatusCode: resp.StatusCode, URL: apiURL}
+		}
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			return nil, fmt.Errorf("updater: %w (%s)", &httpStatusError{StatusCode: resp.StatusCode, URL: apiURL}, strings.TrimSpace(string(body)))
+		}
+
+		var rel GitHubRelease
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&rel); err != nil {
+			return nil, fmt.Errorf("updater: 解析 Release JSON 失败: %w", err)
+		}
+		return &rel, nil
+	}
+
+	var apiErr error
+	if hasProxyForURL(apiURL) {
+		rel, err := tryAPI(true)
+		if err == nil {
+			return rel, nil
+		}
+		if isHTTPNotFound(err) {
+			return nil, fmt.Errorf("updater: 尚未找到任何已发布的 Release")
+		}
+		apiErr = err
+	}
+
+	rel, err := tryAPI(false)
+	if err == nil {
+		return rel, nil
+	}
+	if isHTTPNotFound(err) {
+		return nil, fmt.Errorf("updater: 尚未找到任何已发布的 Release")
+	}
+	if apiErr == nil {
+		apiErr = err
+	}
+
+	// Fallback: resolve latest tag via GitHub web redirect (avoids api.github.com 403/429 rate limits).
+	webURL := fmt.Sprintf("%s/%s/releases/latest", githubWebBaseURL, GitHubRepo)
+	tryWeb := func(useProxy bool) (*GitHubRelease, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, webURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "OpenNoFrp-Updater/"+version.Version)
+		client := newHTTPClient(15*time.Second, useProxy)
+		client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+
+		loc := strings.TrimSpace(resp.Header.Get("Location"))
+		tag := parseReleaseTagFromLocation(loc)
+		if tag == "" {
+			return nil, fmt.Errorf("unexpected redirect status %d location %q", resp.StatusCode, loc)
+		}
+		return buildMinimalRelease(tag), nil
+	}
+
+	var webErr error
+	if hasProxyForURL(webURL) {
+		if rel, err := tryWeb(true); err == nil {
+			return rel, nil
+		} else {
+			webErr = err
+		}
+	}
+	if rel, err := tryWeb(false); err == nil {
+		return rel, nil
+	} else if webErr == nil {
+		webErr = err
+	}
+
+	return nil, fmt.Errorf("%w (web fallback failed: %v)", apiErr, webErr)
+}
+
+func parseReleaseTagFromLocation(location string) string {
+	const marker = "/releases/tag/"
+	idx := strings.Index(location, marker)
+	if idx < 0 {
+		return ""
+	}
+	tag := location[idx+len(marker):]
+	if q := strings.IndexAny(tag, "?#"); q >= 0 {
+		tag = tag[:q]
+	}
+	tag = strings.Trim(tag, "/ ")
+	if tag == "" || strings.Contains(tag, "/") {
+		return ""
+	}
+	return tag
+}
+
+func buildMinimalRelease(tag string) *GitHubRelease {
+	components := []string{"opennofrp-desktop", "opennofrp-client", "opennofrp-server"}
+	assets := make([]ReleaseAsset, 0, len(components))
+	for _, comp := range components {
+		name := fmt.Sprintf("%s-%s-%s", comp, runtime.GOOS, runtime.GOARCH)
+		if runtime.GOOS == "windows" {
+			name += ".exe"
+		}
+		assets = append(assets, ReleaseAsset{
+			Name:               name,
+			BrowserDownloadURL: fmt.Sprintf("%s/%s/releases/download/%s/%s", githubWebBaseURL, GitHubRepo, tag, name),
+		})
+	}
+	return &GitHubRelease{
+		TagName: tag,
+		HTMLURL: fmt.Sprintf("%s/%s/releases/tag/%s", githubWebBaseURL, GitHubRepo, tag),
+		Assets:  assets,
+	}
 }
 
 // FindMatchingAsset 在 Release 中查找与当前操作系统和架构匹配的二进制文件
@@ -170,26 +450,9 @@ func SelfUpdateWithResult(ctx context.Context, componentName string) (Result, er
 func selfUpdate(ctx context.Context, componentName string, installed func(string)) error {
 	fmt.Printf("[OpenNoFrp] 正在检查最新版本 (当前版本: %s)...\n", version.Version)
 
-	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", GitHubRepo)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+	rel, err := fetchLatestRelease(ctx)
 	if err != nil {
 		return err
-	}
-	req.Header.Set("User-Agent", "OpenNoFrp-Updater/"+version.Version)
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("网络请求失败: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("获取 Release 失败 (HTTP %d)", resp.StatusCode)
-	}
-
-	var rel GitHubRelease
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&rel); err != nil {
-		return fmt.Errorf("解析版本信息失败: %w", err)
 	}
 
 	latestTag := strings.TrimSpace(rel.TagName)
@@ -229,7 +492,7 @@ func selfUpdate(ctx context.Context, componentName string, installed func(string
 	defer os.Remove(tmpFile.Name())
 
 	fmt.Printf("[OpenNoFrp] 正在下载最新版本: %s ...\n", downloadURL)
-	if err := downloadAssetToFile(ctx, tmpFile, downloadURL, mirrorPrefix); err != nil {
+	if err := downloadAssetToFile(ctx, tmpFile, downloadURL, configuredMirrorPrefix()); err != nil {
 		_ = tmpFile.Close()
 		return err
 	}
@@ -299,15 +562,44 @@ func probeVersion(ctx context.Context, binaryPath, componentName, expectedTag st
 	defer cancelProbe()
 	cmd := exec.CommandContext(probeCtx, binaryPath, "version")
 	hideWindow(cmd)
-	out, err := cmd.Output()
-	if err != nil || !strings.HasPrefix(string(out), componentName+" "+expectedTag+" (") {
-		return fmt.Errorf("verified binary failed executable version check")
+	out, err := cmd.CombinedOutput()
+	trimmed := strings.TrimSpace(string(out))
+	if err != nil {
+		return fmt.Errorf("verified binary failed executable version check: %w (output: %q)", err, trimmed)
+	}
+	if !strings.HasPrefix(trimmed, componentName+" "+expectedTag+" (") {
+		return fmt.Errorf("verified binary failed executable version check: unexpected output %q", trimmed)
 	}
 	return nil
 }
 
+type httpStatusError struct {
+	StatusCode int
+	URL        string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("HTTP %d", e.StatusCode)
+}
+
+func isHTTPNotFound(err error) bool {
+	var se *httpStatusError
+	return errors.As(err, &se) && se.StatusCode == http.StatusNotFound
+}
+
+func shouldFallbackToMirror(err error) bool {
+	if err == nil {
+		return false
+	}
+	var se *httpStatusError
+	if errors.As(err, &se) {
+		return se.StatusCode >= 500
+	}
+	return true
+}
+
 var (
-	directDownloadTimeout = 20 * time.Second
+	directDownloadTimeout = 120 * time.Second
 	mirrorDownloadTimeout = 180 * time.Second
 )
 
@@ -316,21 +608,37 @@ func downloadAssetToFile(ctx context.Context, tmpFile *os.File, downloadURL, mir
 }
 
 func downloadFileWithMirrorFallback(ctx context.Context, tmpFile *os.File, downloadURL, mirror string, directTimeout, mirrorTimeout time.Duration, maxSize int64) error {
-	downloadToFile := func(targetURL string, timeout time.Duration) error {
+	downloadToFile := func(targetURL string, timeout time.Duration, useProxy bool) error {
 		if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
 		if err := tmpFile.Truncate(0); err != nil {
 			return err
 		}
-		return downloadBounded(ctx, tmpFile, targetURL, timeout, maxSize)
+		return downloadBounded(ctx, tmpFile, targetURL, timeout, maxSize, useProxy)
 	}
 
-	downErr := downloadToFile(downloadURL, directTimeout)
-	if downErr != nil && mirror != "" {
+	downloadWithProxyFallback := func(targetURL string, timeout time.Duration) error {
+		if hasProxyForURL(targetURL) {
+			err := downloadToFile(targetURL, timeout, true)
+			if err == nil || isHTTPNotFound(err) {
+				return err
+			}
+		}
+		return downloadToFile(targetURL, timeout, false)
+	}
+
+	downErr := downloadWithProxyFallback(downloadURL, directTimeout)
+	if downErr == nil {
+		return nil
+	}
+	if isHTTPNotFound(downErr) {
+		return downErr
+	}
+	if mirror != "" && shouldFallbackToMirror(downErr) {
 		mirrorURL := mirror + downloadURL
-		fmt.Printf("[OpenNoFrp] 直连 GitHub 下载失败或超时（%v），正在自动切换至国内加速镜像: %s ...\n", downErr, mirrorURL)
-		if mErr := downloadToFile(mirrorURL, mirrorTimeout); mErr != nil {
+		fmt.Printf("[OpenNoFrp] 直连 GitHub 下载失败或超时（%v），正在自动切换至加速镜像: %s ...\n", downErr, mirrorURL)
+		if mErr := downloadWithProxyFallback(mirrorURL, mirrorTimeout); mErr != nil {
 			return fmt.Errorf("写入临时升级文件失败 (GitHub 直连: %v; 加速镜像: %w)", downErr, mErr)
 		}
 		return nil
@@ -338,7 +646,7 @@ func downloadFileWithMirrorFallback(ctx context.Context, tmpFile *os.File, downl
 	return downErr
 }
 
-func downloadBounded(ctx context.Context, dst io.Writer, rawURL string, timeout time.Duration, maxSize int64) error {
+func downloadBounded(ctx context.Context, dst io.Writer, rawURL string, timeout time.Duration, maxSize int64, useSystemProxy bool) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
@@ -346,19 +654,20 @@ func downloadBounded(ctx context.Context, dst io.Writer, rawURL string, timeout 
 		return err
 	}
 	req.Header.Set("User-Agent", "OpenNoFrp-Updater/"+version.Version)
-	client := &http.Client{CheckRedirect: func(next *http.Request, via []*http.Request) error {
+	client := newHTTPClient(timeout, useSystemProxy)
+	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
 		if len(via) >= 10 || (req.URL.Scheme == "https" && next.URL.Scheme != "https") {
 			return fmt.Errorf("unexpected download redirect")
 		}
 		return nil
-	}}
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
+		return &httpStatusError{StatusCode: resp.StatusCode, URL: rawURL}
 	}
 	if resp.ContentLength > maxSize {
 		return fmt.Errorf("download exceeds %d bytes", maxSize)

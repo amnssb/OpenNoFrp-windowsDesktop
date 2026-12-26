@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -280,6 +281,67 @@ func TestFetchVerifiedDigest_SHA256SumsAndEd25519(t *testing.T) {
 		defer cancel()
 		if _, err := fetchVerifiedDigestWithConfig(ctx, srv.URL, "v1.0.0", asset, "", pubHex, false, "gh"); err == nil {
 			t.Fatal("expected error for tampered Ed25519 signature")
+		}
+	})
+}
+
+func TestFetchVerifiedDigest_SHA256SumsFetchedBeforeManifest(t *testing.T) {
+	content := []byte("desktop-binary-order-test")
+	asset := "opennofrp-desktop-windows-amd64.exe"
+	sums := fmt.Sprintf("%x  %s\n", sha256.Sum256(content), asset)
+	manifest := fmt.Sprintf("%x %d %s\n", sha256.Sum256(content), len(content), asset)
+
+	t.Run("fetches SHA256SUMS.txt first without touching release-manifest.txt", func(t *testing.T) {
+		var mu sync.Mutex
+		var paths []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			paths = append(paths, r.URL.Path)
+			mu.Unlock()
+			switch r.URL.Path {
+			case "/SHA256SUMS.txt":
+				_, _ = w.Write([]byte(sums))
+			case "/release-manifest.txt":
+				_, _ = w.Write([]byte(manifest))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := fetchVerifiedDigestWithConfig(ctx, srv.URL, "v1.0.0", asset, "", "", false, "gh"); err != nil {
+			t.Fatalf("fetchVerifiedDigestWithConfig failed: %v", err)
+		}
+		if len(paths) != 1 || paths[0] != "/SHA256SUMS.txt" {
+			t.Fatalf("requested paths = %v, want [/SHA256SUMS.txt]", paths)
+		}
+	})
+
+	t.Run("falls back to release-manifest.txt only after SHA256SUMS.txt 404", func(t *testing.T) {
+		var mu sync.Mutex
+		var paths []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			paths = append(paths, r.URL.Path)
+			mu.Unlock()
+			switch r.URL.Path {
+			case "/release-manifest.txt":
+				_, _ = w.Write([]byte(manifest))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := fetchVerifiedDigestWithConfig(ctx, srv.URL, "v1.0.0", asset, "", "", false, "gh"); err != nil {
+			t.Fatalf("fetchVerifiedDigestWithConfig failed: %v", err)
+		}
+		if len(paths) != 2 || paths[0] != "/SHA256SUMS.txt" || paths[1] != "/release-manifest.txt" {
+			t.Fatalf("requested paths = %v, want [/SHA256SUMS.txt /release-manifest.txt]", paths)
 		}
 	})
 }

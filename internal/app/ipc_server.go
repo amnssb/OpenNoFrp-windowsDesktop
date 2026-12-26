@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -180,6 +181,8 @@ func NewLocalIPCServerWithOptions(engine *Engine, svcMgr platform.ServiceManager
 		cfgPath := strings.TrimSpace(req.ConfigPath)
 		stateDir := strings.TrimSpace(req.StateDir)
 		profileID := strings.TrimSpace(req.ProfileID)
+		var persistEntry *daemonActiveProfileFile
+		writeLegacyActive := false
 
 		if allowedStateDir != "" {
 			if profileID != "" && strings.TrimSpace(req.ConfigTOML) != "" {
@@ -198,20 +201,26 @@ func NewLocalIPCServerWithOptions(engine *Engine, svcMgr platform.ServiceManager
 					return
 				}
 				cfgPath = filepath.Join(profDir, "client.toml")
+				oldCfg, oldErr := config.Load(cfgPath)
 				if err := writePrivateFileAtomic(cfgPath, []byte(req.ConfigTOML)); err != nil {
 					writeIPCError(w, http.StatusInternalServerError, "failed to persist profile configuration")
 					return
 				}
-				entry := daemonActiveProfileFile{
+				if oldErr == nil {
+					if newCfg, newErr := config.Load(cfgPath); newErr == nil {
+						if !strings.EqualFold(strings.TrimSpace(oldCfg.Server.Addr), strings.TrimSpace(newCfg.Server.Addr)) || oldCfg.Server.Port != newCfg.Server.Port {
+							if rmErr := os.Remove(config.ServerPinPath(cfgPath)); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+								engine.Logger().Warn("failed to remove stale server-pin.toml", "profile", profileID, "error", rmErr)
+							}
+						}
+					}
+				}
+				persistEntry = &daemonActiveProfileFile{
 					ProfileID:   profileID,
 					ProfileName: strings.TrimSpace(req.ProfileName),
 					ConfigPath:  cfgPath,
 				}
-				activeProfilesMu.Lock()
-				activeMeta, _ := json.MarshalIndent(entry, "", "  ")
-				_ = writePrivateFileAtomic(filepath.Join(allowedStateDir, "active-profile.json"), activeMeta)
-				_ = upsertActiveProfileFile(allowedStateDir, entry)
-				activeProfilesMu.Unlock()
+				writeLegacyActive = true
 				stateDir = allowedStateDir
 			} else {
 				if cfgPath == "" {
@@ -236,13 +245,11 @@ func NewLocalIPCServerWithOptions(engine *Engine, svcMgr platform.ServiceManager
 						writeIPCError(w, http.StatusBadRequest, "invalid profile_id")
 						return
 					}
-					activeProfilesMu.Lock()
-					_ = upsertActiveProfileFile(allowedStateDir, daemonActiveProfileFile{
+					persistEntry = &daemonActiveProfileFile{
 						ProfileID:   profileID,
 						ProfileName: strings.TrimSpace(req.ProfileName),
 						ConfigPath:  cfgPath,
-					})
-					activeProfilesMu.Unlock()
+					}
 				}
 			}
 		}
@@ -257,6 +264,21 @@ func NewLocalIPCServerWithOptions(engine *Engine, svcMgr platform.ServiceManager
 				writeIPCError(w, http.StatusBadRequest, sanitizeIPCError(err, allowedStateDir, allowedCfgPath))
 				return
 			}
+		}
+
+		if allowedStateDir != "" && persistEntry != nil {
+			activeProfilesMu.Lock()
+			if writeLegacyActive {
+				if activeMeta, mErr := json.MarshalIndent(*persistEntry, "", "  "); mErr != nil {
+					engine.Logger().Warn("failed to marshal active-profile.json", "profile", persistEntry.ProfileID, "error", mErr)
+				} else if wErr := writePrivateFileAtomic(filepath.Join(allowedStateDir, "active-profile.json"), activeMeta); wErr != nil {
+					engine.Logger().Warn("failed to persist active-profile.json", "profile", persistEntry.ProfileID, "error", wErr)
+				}
+			}
+			if uErr := upsertActiveProfileFile(allowedStateDir, *persistEntry); uErr != nil {
+				engine.Logger().Warn("failed to persist active-profiles.json", "profile", persistEntry.ProfileID, "error", uErr)
+			}
+			activeProfilesMu.Unlock()
 		}
 		writeIPCJSON(w, http.StatusOK, ipcOKResponse{OK: true})
 	})
@@ -601,8 +623,19 @@ func writePrivateFileAtomic(targetPath string, data []byte) error {
 	if err := winsec.RestrictFile(tmpPath); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		return err
+	var renameErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		renameErr = os.Rename(tmpPath, targetPath)
+		if renameErr == nil {
+			break
+		}
+		if runtime.GOOS != "windows" {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if renameErr != nil {
+		return renameErr
 	}
 	return winsec.RestrictFile(targetPath)
 }
@@ -972,6 +1005,16 @@ func (p *LocalIPCProxy) StartProfileTunnel(ctx context.Context, profileID, profi
 		ProfileID:   profileID,
 		ProfileName: profileName,
 		ConfigTOML:  configTOML,
+	}, nil)
+}
+
+// StartProfileTunnelWithPath instructs the daemon to start the given profile using an existing configPath on disk.
+func (p *LocalIPCProxy) StartProfileTunnelWithPath(ctx context.Context, profileID, profileName, configPath, stateDir string) error {
+	return p.doJSON(ctx, http.MethodPost, "/local/v1/tunnel/start", ipcStartTunnelRequest{
+		ProfileID:   profileID,
+		ProfileName: profileName,
+		ConfigPath:  configPath,
+		StateDir:    stateDir,
 	}, nil)
 }
 

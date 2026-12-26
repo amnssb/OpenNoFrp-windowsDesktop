@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -65,6 +66,7 @@ type App struct {
 	trayState        platform.TrayState
 	runtimeMode       RuntimeMode
 	daemonConn        bool
+	daemonVersion     string
 	daemonActiveProf  *IPCActiveProfileResponse
 	daemonActiveProfs map[string]IPCActiveProfileResponse
 	ipcFailCount      int
@@ -72,6 +74,7 @@ type App struct {
 	sseRunning       bool
 	sseGen           uint64
 	localLogUnsub    func()
+	relaunchFn       func() error
 
 	subMu     sync.RWMutex
 	nextSubID uint64
@@ -144,6 +147,13 @@ func (a *App) SetDialogHandlers(
 	a.mu.Lock()
 	a.selectDirFn = selectDirFn
 	a.saveFileFn = saveFileFn
+	a.mu.Unlock()
+}
+
+// SetRelaunchHandler configures the callback invoked by RestartApp to relaunch the desktop GUI.
+func (a *App) SetRelaunchHandler(fn func() error) {
+	a.mu.Lock()
+	a.relaunchFn = fn
 	a.mu.Unlock()
 }
 
@@ -348,11 +358,15 @@ func (a *App) refreshDaemonConnection(parentCtx context.Context) {
 	probeCtx, cancel := context.WithTimeout(parentCtx, 2*time.Second)
 	defer cancel()
 
-	if _, err := a.ipcProxy.Health(probeCtx); err != nil {
+	health, err := a.ipcProxy.Health(probeCtx)
+	if err != nil {
 		a.noteDaemonIPCFailure()
 		return
 	}
 	a.noteDaemonIPCSuccess()
+	a.mu.Lock()
+	a.daemonVersion = strings.TrimSpace(health.Version)
+	a.mu.Unlock()
 
 	a.mu.RLock()
 	alreadyRunning := a.daemonConn && a.sseRunning
@@ -426,6 +440,7 @@ func (a *App) disconnectDaemonMode() {
 	wasConnected := a.daemonConn
 	a.daemonConn = false
 	a.runtimeMode = RuntimeModePortable
+	a.daemonVersion = ""
 	a.daemonActiveProf = nil
 	a.daemonActiveProfs = nil
 	a.ipcFailCount = 0
@@ -456,6 +471,7 @@ func (a *App) runDaemonSSERelay(ctx context.Context, gen uint64) {
 	if ctx.Err() == nil {
 		a.daemonConn = false
 		a.runtimeMode = RuntimeModePortable
+		a.daemonVersion = ""
 		a.daemonActiveProf = nil
 		a.daemonActiveProfs = nil
 	}
@@ -539,12 +555,21 @@ func (a *App) enrichOverview(ov OverviewStatus) OverviewStatus {
 	a.mu.RLock()
 	mode := a.runtimeMode
 	daemonConn := a.daemonConn
+	daemonVersion := a.daemonVersion
 	daemonProf := a.daemonActiveProf
 	daemonProfs := a.daemonActiveProfs
 	a.mu.RUnlock()
 
 	ov.RuntimeMode = mode
 	ov.DaemonConnected = daemonConn
+	if daemonConn && mode == RuntimeModeService {
+		ov.DaemonVersion = daemonVersion
+		ov.DaemonVersionMismatch = daemonVersion != "" && version.Version != "" && version.Version != "dev" &&
+			!strings.EqualFold(strings.TrimPrefix(daemonVersion, "v"), strings.TrimPrefix(version.Version, "v"))
+	} else {
+		ov.DaemonVersion = ""
+		ov.DaemonVersionMismatch = false
+	}
 
 	for i := range ov.Tunnels {
 		t := &ov.Tunnels[i]
@@ -587,6 +612,15 @@ func (a *App) enrichOverview(ov OverviewStatus) OverviewStatus {
 		}
 	}
 
+	// Always preserve the user's selected focus profile from the store;
+	// only fall back to daemonProf when store profile metadata is empty.
+	if prof.ID != "" {
+		ov.ActiveProfileID = prof.ID
+	}
+	if prof.Name != "" {
+		ov.ActiveProfileName = prof.Name
+	}
+
 	if daemonConn && mode == RuntimeModeService && daemonProf != nil {
 		if ov.ActiveProfileID == "" && daemonProf.ProfileID != "" {
 			ov.ActiveProfileID = daemonProf.ProfileID
@@ -594,18 +628,20 @@ func (a *App) enrichOverview(ov OverviewStatus) OverviewStatus {
 		if ov.ActiveProfileName == "" && daemonProf.ProfileName != "" {
 			ov.ActiveProfileName = daemonProf.ProfileName
 		}
-		if ov.ServerAddress == "" && daemonProf.ServerAddr != "" {
-			port := daemonProf.ServerPort
-			if port <= 0 {
-				port = 17000
+		if daemonProf.ProfileID == "" || daemonProf.ProfileID == ov.ActiveProfileID {
+			if ov.ServerAddress == "" && daemonProf.ServerAddr != "" {
+				port := daemonProf.ServerPort
+				if port <= 0 {
+					port = 17000
+				}
+				ov.ServerAddress = net.JoinHostPort(daemonProf.ServerAddr, strconv.Itoa(port))
 			}
-			ov.ServerAddress = net.JoinHostPort(daemonProf.ServerAddr, strconv.Itoa(port))
-		}
-		if ov.ClientID == "" && daemonProf.ClientID != "" {
-			ov.ClientID = daemonProf.ClientID
-		}
-		if ov.Fingerprint == "" && daemonProf.Fingerprint != "" {
-			ov.Fingerprint = daemonProf.Fingerprint
+			if ov.ClientID == "" && daemonProf.ClientID != "" {
+				ov.ClientID = daemonProf.ClientID
+			}
+			if ov.Fingerprint == "" && daemonProf.Fingerprint != "" {
+				ov.Fingerprint = daemonProf.Fingerprint
+			}
 		}
 	}
 
@@ -736,11 +772,11 @@ func (a *App) GetRules() ([]RuleView, error) {
 		defer cancel()
 		if rules, err := a.ipcProxy.GetRules(ctx, false); err == nil {
 			a.noteDaemonIPCSuccess()
-			return rules, nil
+			return a.enrichRulesProfileNames(rules), nil
 		}
 		a.noteDaemonIPCFailure()
 	}
-	return a.engine.GetRules(nil), nil
+	return a.enrichRulesProfileNames(a.engine.GetRules(nil)), nil
 }
 
 // 3. RefreshRuleDiagnostics forces a live local socket scan and re-evaluates rule source-IP health.
@@ -750,11 +786,35 @@ func (a *App) RefreshRuleDiagnostics() ([]RuleView, error) {
 		defer cancel()
 		if rules, err := a.ipcProxy.GetRules(ctx, true); err == nil {
 			a.noteDaemonIPCSuccess()
-			return rules, nil
+			return a.enrichRulesProfileNames(rules), nil
 		}
 		a.noteDaemonIPCFailure()
 	}
-	return a.engine.RefreshRuleDiagnostics(nil), nil
+	return a.enrichRulesProfileNames(a.engine.RefreshRuleDiagnostics(nil)), nil
+}
+
+func (a *App) enrichRulesProfileNames(rules []RuleView) []RuleView {
+	if len(rules) == 0 {
+		return rules
+	}
+	var nameByID map[string]string
+	for i := range rules {
+		if rules[i].ProfileName == "" && rules[i].ProfileID != "" {
+			if nameByID == nil {
+				profiles := a.store.ListProfiles()
+				nameByID = make(map[string]string, len(profiles))
+				for _, p := range profiles {
+					if p.ID != "" && p.Name != "" {
+						nameByID[p.ID] = p.Name
+					}
+				}
+			}
+			if name, ok := nameByID[rules[i].ProfileID]; ok {
+				rules[i].ProfileName = name
+			}
+		}
+	}
+	return rules
 }
 
 // 4. StartTunnel starts the control tunnel for the active profile.
@@ -772,6 +832,13 @@ func (a *App) startProfile(prof Profile) error {
 		defer cancel()
 		if raw, err := os.ReadFile(prof.ConfigPath); err == nil && len(raw) > 0 && prof.ID != "" {
 			if err := a.ipcProxy.StartProfileTunnel(ctx, prof.ID, prof.Name, string(raw)); err != nil {
+				return err
+			}
+			a.noteDaemonIPCSuccess()
+			return nil
+		}
+		if prof.ID != "" {
+			if err := a.ipcProxy.StartProfileTunnelWithPath(ctx, prof.ID, prof.Name, prof.ConfigPath, prof.StateDir); err != nil {
 				return err
 			}
 			a.noteDaemonIPCSuccess()
@@ -916,6 +983,26 @@ func (a *App) ListProfiles() ([]Profile, error) {
 	list := a.store.ListProfiles()
 	if list == nil {
 		list = []Profile{}
+	}
+	a.mu.RLock()
+	daemonConn := a.daemonConn && a.runtimeMode == RuntimeModeService
+	daemonProfs := a.daemonActiveProfs
+	a.mu.RUnlock()
+
+	if daemonConn && len(daemonProfs) > 0 {
+		for i := range list {
+			if dp, ok := daemonProfs[list[i].ID]; ok {
+				if dp.HasCredentials {
+					list[i].HasCredentials = true
+				}
+				if list[i].ClientID == "" && dp.ClientID != "" {
+					list[i].ClientID = dp.ClientID
+				}
+				if list[i].Fingerprint == "" && dp.Fingerprint != "" {
+					list[i].Fingerprint = dp.Fingerprint
+				}
+			}
+		}
 	}
 	return list, nil
 }
@@ -1085,7 +1172,13 @@ func (a *App) ApplyOnboarding(req ProfileUpdateRequest, installService bool) (Ov
 		a.mu.RUnlock()
 		a.refreshDaemonConnection(ctx)
 		if a.isDaemonConnected() {
-			_ = a.StartTunnel()
+			if err := a.StartProfileTunnel(prof.ID); err != nil {
+				return OverviewStatus{}, err
+			}
+		} else {
+			if err := a.StartTunnel(); err != nil {
+				return OverviewStatus{}, err
+			}
 		}
 	} else {
 		if err := a.StartTunnel(); err != nil {
@@ -1101,14 +1194,36 @@ func (a *App) ApplyOnboarding(req ProfileUpdateRequest, installService bool) (Ov
 }
 
 func (a *App) installAndStartServiceForProfile(prof Profile) error {
-	stateDir := strings.TrimSpace(prof.StateDir)
-	cfgPath := strings.TrimSpace(prof.ConfigPath)
-	if stateDir == "" && cfgPath != "" {
-		stateDir = filepath.Dir(cfgPath)
+	if st, err := a.svcMgr.Status(a.serviceName); err == nil && st.Installed {
+		if st.State == platform.ServiceStateRunning {
+			return nil
+		}
+		if !a.svcMgr.IsElevated() {
+			exe, exeErr := os.Executable()
+			if exeErr != nil {
+				return fmt.Errorf("获取程序路径失败: %w", exeErr)
+			}
+			if runErr := a.svcMgr.RunElevated(exe, []string{"service", "start", "-name", a.serviceName}); runErr != nil {
+				return fmt.Errorf("提权启动系统服务失败: %w", runErr)
+			}
+			a.waitForServiceState(func(s platform.ServiceStatus) bool {
+				return s.Installed && s.State == platform.ServiceStateRunning
+			}, 6*time.Second)
+		} else if startErr := a.svcMgr.Start(a.serviceName); startErr != nil {
+			return startErr
+		}
+		a.engine.InvalidateServiceCache()
+		return nil
+	}
+
+	stateDir := strings.TrimSpace(a.store.baseDir)
+	if stateDir == "" {
+		stateDir = DefaultDesktopStoreDir()
 	}
 	if stateDir == "" {
 		stateDir = config.DefaultStateDir()
 	}
+	cfgPath := strings.TrimSpace(prof.ConfigPath)
 	if cfgPath == "" {
 		cfgPath = filepath.Join(stateDir, "client.toml")
 	}
@@ -1132,6 +1247,7 @@ func (a *App) installAndStartServiceForProfile(prof Profile) error {
 		a.waitForServiceState(func(st platform.ServiceStatus) bool {
 			return st.Installed && st.State == platform.ServiceStateRunning
 		}, 6*time.Second)
+		a.engine.InvalidateServiceCache()
 		return nil
 	}
 
@@ -1151,7 +1267,11 @@ func (a *App) installAndStartServiceForProfile(prof Profile) error {
 	}); err != nil {
 		return err
 	}
-	return a.svcMgr.Start(a.serviceName)
+	if err := a.svcMgr.Start(a.serviceName); err != nil {
+		return err
+	}
+	a.engine.InvalidateServiceCache()
+	return nil
 }
 
 // 17. GetVPNStatus returns live Temporary VPN status merged with saved leases.
@@ -1364,7 +1484,7 @@ func (a *App) TestLocalPort(host string, port int) (LocalPortTestResult, error) 
 	}
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	start := time.Now()
-	dialer := net.Dialer{Timeout: 2 * time.Second}
+	dialer := net.Dialer{Timeout: 3 * time.Second}
 	conn, err := dialer.DialContext(a.baseCtx(), "tcp", addr)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
@@ -1671,15 +1791,99 @@ func (a *App) CheckUpdate() (UpdateCheckInfo, error) {
 	}, nil
 }
 
+type updateResultFile struct {
+	Updated bool   `json:"updated"`
+	Version string `json:"version,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+// RestartApp triggers a detached relaunch of the desktop GUI application.
+func (a *App) RestartApp() error {
+	a.mu.RLock()
+	fn := a.relaunchFn
+	a.mu.RUnlock()
+	if fn == nil {
+		return errors.New("当前运行环境不支持应用内自动重启，请手动重新打开应用")
+	}
+	return fn()
+}
+
+func (a *App) restartRunningService(exe string) (bool, error) {
+	if runtime.GOOS != "windows" {
+		return false, nil
+	}
+	st, err := a.svcMgr.Status(a.serviceName)
+	if err != nil || !st.Installed || st.State != platform.ServiceStateRunning {
+		return false, nil
+	}
+	if a.svcMgr.IsElevated() {
+		if err := a.svcMgr.Restart(a.serviceName); err != nil {
+			return true, err
+		}
+	} else {
+		if strings.TrimSpace(exe) == "" {
+			var exeErr error
+			exe, exeErr = os.Executable()
+			if exeErr != nil {
+				return true, exeErr
+			}
+		}
+		if err := a.svcMgr.RunElevated(exe, []string{"service", "restart", "-name", a.serviceName}); err != nil {
+			return true, err
+		}
+		a.waitForServiceState(func(s platform.ServiceStatus) bool {
+			return s.Installed && s.State == platform.ServiceStateRunning
+		}, 6*time.Second)
+	}
+	a.engine.InvalidateServiceCache()
+	a.refreshDaemonConnection(a.baseCtx())
+	a.emitCurrentOverview()
+	return true, nil
+}
+
 // 32. ApplyUpdate invokes verified self-update and returns a user-facing status summary.
 func (a *App) ApplyUpdate() (string, error) {
 	if runtime.GOOS == "windows" && !a.svcMgr.IsElevated() {
 		if exe, exeErr := os.Executable(); exeErr == nil && exe != "" {
 			if !isDirWritable(filepath.Dir(exe)) {
-				if err := a.svcMgr.RunElevated(exe, []string{"update", "-component", "opennofrp-desktop"}); err != nil {
-					return "", fmt.Errorf("提权执行更新失败: %w", err)
+				tmpFile, tmpErr := os.CreateTemp(os.TempDir(), "opennofrp-update-result-*.json")
+				if tmpErr != nil {
+					return "", fmt.Errorf("创建更新结果临时文件失败: %w", tmpErr)
 				}
-				return "已启动提权更新程序，更新完成后请重启应用", nil
+				resultPath := tmpFile.Name()
+				_ = tmpFile.Close()
+				defer os.Remove(resultPath)
+
+				runErr := a.svcMgr.RunElevated(exe, []string{
+					"update", "-component", "opennofrp-desktop", "-result-file", resultPath,
+				})
+				var resFile updateResultFile
+				if raw, readErr := os.ReadFile(resultPath); readErr == nil && len(bytes.TrimSpace(raw)) > 0 {
+					if uErr := json.Unmarshal(raw, &resFile); uErr == nil {
+						if resFile.Error != "" {
+							return "", errors.New(resFile.Error)
+						}
+					} else if runErr != nil {
+						return "", fmt.Errorf("提权执行更新失败: %w", runErr)
+					}
+				} else if runErr != nil {
+					return "", fmt.Errorf("提权执行更新失败: %w", runErr)
+				}
+
+				if !resFile.Updated {
+					if resFile.Version != "" {
+						return fmt.Sprintf("当前已是最新版本 (%s)", resFile.Version), nil
+					}
+					return "当前已是最新版本", nil
+				}
+				restarted, svcErr := a.restartRunningService(exe)
+				if svcErr != nil {
+					return fmt.Sprintf("已更新至 %s，但系统服务重启失败: %v，请重启应用以生效", resFile.Version, svcErr), nil
+				}
+				if restarted {
+					return fmt.Sprintf("已更新至 %s，系统服务已重启，请重启应用以生效", resFile.Version), nil
+				}
+				return fmt.Sprintf("已更新至 %s，请重启应用以生效", resFile.Version), nil
 			}
 		}
 	}
@@ -1694,7 +1898,15 @@ func (a *App) ApplyUpdate() (string, error) {
 	if !res.Updated {
 		return fmt.Sprintf("当前已是最新版本 (%s)", res.Version), nil
 	}
-	return fmt.Sprintf("已更新至 %s，请重启应用或系统服务以生效", res.Version), nil
+	exe, _ := os.Executable()
+	restarted, svcErr := a.restartRunningService(exe)
+	if svcErr != nil {
+		return fmt.Sprintf("已更新至 %s，但系统服务重启失败: %v，请重启应用以生效", res.Version, svcErr), nil
+	}
+	if restarted {
+		return fmt.Sprintf("已更新至 %s，系统服务已重启，请重启应用以生效", res.Version), nil
+	}
+	return fmt.Sprintf("已更新至 %s，请重启应用以生效", res.Version), nil
 }
 
 // RollbackUpdate restores the previous executable from the .bak backup file.
@@ -1703,7 +1915,13 @@ func (a *App) RollbackUpdate() error {
 	if err != nil {
 		return fmt.Errorf("无法定位当前可执行文件: %w", err)
 	}
-	return updater.RestorePrevious(exe)
+	if err := updater.RestorePrevious(exe); err != nil {
+		return err
+	}
+	if _, svcErr := a.restartRunningService(exe); svcErr != nil {
+		return fmt.Errorf("已回滚可执行文件，但重启系统服务失败: %w", svcErr)
+	}
+	return nil
 }
 
 func isDirWritable(dir string) bool {
@@ -1822,6 +2040,9 @@ func (a *App) PanelListRules(clientID string) ([]RuleView, error) {
 		if localRules, lrErr := a.GetRules(); lrErr == nil && len(localRules) > 0 {
 			localByID = make(map[int64]RuleView, len(localRules))
 			for _, lr := range localRules {
+				if prof.ID != "" && lr.ProfileID != "" && lr.ProfileID != prof.ID {
+					continue
+				}
 				localByID[lr.ID] = lr
 			}
 		}

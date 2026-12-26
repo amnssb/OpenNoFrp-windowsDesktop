@@ -91,6 +91,21 @@ func runGUI(application *app.App) error {
 		return *p, true
 	}
 
+	application.SetRelaunchHandler(func() error {
+		exe, err := os.Executable()
+		if err != nil {
+			return fmt.Errorf("获取当前程序路径失败: %w", err)
+		}
+		if err := spawnDetachedRelaunch(exe, os.Getpid()); err != nil {
+			return fmt.Errorf("启动新进程失败: %w", err)
+		}
+		forceQuit.Store(true)
+		if ctx, ok := getCtx(); ok {
+			wailsRuntime.Quit(ctx)
+		}
+		return nil
+	})
+
 	showWindow := func() {
 		ctx, ok := getCtx()
 		if !ok {

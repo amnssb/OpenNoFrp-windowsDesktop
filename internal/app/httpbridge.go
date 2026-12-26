@@ -572,6 +572,8 @@ func dispatchAppMethod(a *App, method string, args []json.RawMessage) (any, bool
 		return res, false, err
 	case "RollbackUpdate":
 		return nil, false, a.RollbackUpdate()
+	case "RestartApp":
+		return nil, false, a.RestartApp()
 
 	case "PanelTestConnection":
 		panelURL, err := decodeBridgeArg[string](args, 0, true)

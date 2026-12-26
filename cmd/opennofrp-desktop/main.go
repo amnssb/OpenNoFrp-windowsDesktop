@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -86,6 +87,10 @@ func main() {
 			printUsage()
 			return
 		}
+	}
+
+	if pid := parseWaitPIDFlag(os.Args[1:]); pid > 0 {
+		waitForPIDExit(pid, 10*time.Second)
 	}
 
 	application, err := app.NewApp(app.AppOptions{})
@@ -230,13 +235,19 @@ func runDaemonCommand(args []string) error {
 	bootCfg := resolvedCfg
 	if len(bootProfiles) == 0 {
 		if activeRaw, err := os.ReadFile(filepath.Join(resolvedState, "active-profile.json")); err == nil {
-			var meta struct {
-				ConfigPath string `json:"config_path"`
-			}
+			var meta bootProfile
 			if json.Unmarshal(activeRaw, &meta) == nil && strings.TrimSpace(meta.ConfigPath) != "" {
 				if ok, pathErr := winsec.IsPathWithinDir(meta.ConfigPath, resolvedState); pathErr == nil && ok {
 					if info, statErr := os.Stat(meta.ConfigPath); statErr == nil && !info.IsDir() {
 						bootCfg = meta.ConfigPath
+						if strings.TrimSpace(meta.ProfileID) != "" {
+							bootProfiles = append(bootProfiles, meta)
+							if migratedRaw, mErr := json.MarshalIndent(struct {
+								Profiles []bootProfile `json:"profiles"`
+							}{Profiles: bootProfiles}, "", "  "); mErr == nil {
+								_ = os.WriteFile(filepath.Join(resolvedState, "active-profiles.json"), migratedRaw, 0o600)
+							}
+						}
 					}
 				}
 			}
@@ -324,13 +335,53 @@ func runDaemonCommand(args []string) error {
 	return run(ctx, nil)
 }
 
+func parseWaitPIDFlag(args []string) int {
+	for i := 0; i < len(args); i++ {
+		arg := strings.TrimSpace(args[i])
+		if arg == "--wait-pid" || arg == "-wait-pid" {
+			if i+1 < len(args) {
+				if pid, err := strconv.Atoi(strings.TrimSpace(args[i+1])); err == nil && pid > 0 {
+					return pid
+				}
+			}
+		} else if strings.HasPrefix(arg, "--wait-pid=") {
+			if pid, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(arg, "--wait-pid="))); err == nil && pid > 0 {
+				return pid
+			}
+		} else if strings.HasPrefix(arg, "-wait-pid=") {
+			if pid, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(arg, "-wait-pid="))); err == nil && pid > 0 {
+				return pid
+			}
+		}
+	}
+	return 0
+}
+
 func runUpdateCommand(args []string) error {
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
 	component := fs.String("component", "opennofrp-desktop", "Upstream release component name")
+	resultFile := fs.String("result-file", "", "Optional path to write JSON update result")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return updater.SelfUpdate(ctx, *component)
+	res, err := updater.SelfUpdateWithResult(ctx, *component)
+	if rf := strings.TrimSpace(*resultFile); rf != "" {
+		payload := struct {
+			Updated bool   `json:"updated"`
+			Version string `json:"version,omitempty"`
+			Error   string `json:"error,omitempty"`
+		}{
+			Updated: res.Updated,
+			Version: res.Version,
+		}
+		if err != nil {
+			payload.Error = err.Error()
+		}
+		if raw, mErr := json.Marshal(payload); mErr == nil {
+			_ = os.WriteFile(rf, raw, 0o600)
+		}
+	}
+	return err
 }

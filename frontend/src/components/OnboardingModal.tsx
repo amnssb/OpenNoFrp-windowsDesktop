@@ -22,6 +22,7 @@ import { Modal } from './Modal';
 
 interface OnboardingModalProps {
   open: boolean;
+  serviceInstalled?: boolean;
   onClose: () => void;
   onApplied: (status: OverviewStatus) => void;
   onNotify: (kind: 'success' | 'error' | 'info' | 'warning', message: string) => void;
@@ -38,12 +39,13 @@ fingerprint = "SHA256:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"
 
 export function OnboardingModal({
   open,
+  serviceInstalled = false,
   onClose,
   onApplied,
   onNotify,
 }: OnboardingModalProps) {
   const [tab, setTab] = useState<OnboardTab>('paste');
-  const [installService, setInstallService] = useState(true);
+  const [installService, setInstallService] = useState(!serviceInstalled);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
@@ -71,7 +73,7 @@ export function OnboardingModal({
   useEffect(() => {
     if (!open) {
       setTab('paste');
-      setInstallService(true);
+      setInstallService(!serviceInstalled);
       setSubmitting(false);
       setError('');
       setRawInput('');
@@ -91,9 +93,10 @@ export function OnboardingModal({
       setManualPanelToken('');
       return;
     }
+    setInstallService(!serviceInstalled);
     setError('');
     setSubmitting(false);
-  }, [open]);
+  }, [open, serviceInstalled]);
 
   // Debounced smart-paste parser
   useEffect(() => {
@@ -238,7 +241,10 @@ export function OnboardingModal({
 
     setSubmitting(true);
     try {
-      const overview = await desktopAPI.ApplyOnboarding(req, installService);
+      const overview = await desktopAPI.ApplyOnboarding(
+        req,
+        serviceInstalled ? false : installService,
+      );
       onApplied(overview);
       onNotify('success', `已成功接入节点「${req.name}」并启动控制隧道`);
       onClose();
@@ -614,15 +620,21 @@ export function OnboardingModal({
         )}
 
         <div className="pt-3 border-t border-[var(--border)] flex flex-wrap items-center justify-between gap-3 text-xs">
-          <label className="inline-flex items-center gap-2 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={installService}
-              onChange={(e) => setInstallService(e.target.checked)}
-              className="accent-[var(--primary)]"
-            />
-            <span>同时注册为 Windows 后台服务 (推荐，支持透明源 IP)</span>
-          </label>
+          {serviceInstalled ? (
+            <span className="text-[var(--success)]">
+              后台服务已在运行，新节点将直接接入多隧道并发服务，无需重复安装服务
+            </span>
+          ) : (
+            <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={installService}
+                onChange={(e) => setInstallService(e.target.checked)}
+                className="accent-[var(--primary)]"
+              />
+              <span>同时注册为 Windows 后台服务 (推荐，支持透明源 IP)</span>
+            </label>
+          )}
           <button
             type="button"
             disabled={!canConfirm}

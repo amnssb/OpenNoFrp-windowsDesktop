@@ -135,9 +135,11 @@ type ProfileTunnelStatus struct {
 
 // OverviewStatus aggregates live runtime telemetry for the overview dashboard & header.
 type OverviewStatus struct {
-	RuntimeMode       RuntimeMode            `json:"runtime_mode"`
-	DaemonConnected   bool                   `json:"daemon_connected"`
-	TunnelState       TunnelState            `json:"tunnel_state"`
+	RuntimeMode           RuntimeMode            `json:"runtime_mode"`
+	DaemonConnected       bool                   `json:"daemon_connected"`
+	DaemonVersion         string                 `json:"daemon_version,omitempty"`
+	DaemonVersionMismatch bool                   `json:"daemon_version_mismatch,omitempty"`
+	TunnelState           TunnelState            `json:"tunnel_state"`
 	StateMessage      string                 `json:"state_message,omitempty"`
 	ActiveProfileID   string                 `json:"active_profile_id"`
 	ActiveProfileName string                 `json:"active_profile_name"`
@@ -167,7 +169,7 @@ type OverviewStatus struct {
 	Service           platform.ServiceStatus `json:"service"`
 	Tofu              *TofuChallenge         `json:"tofu,omitempty"`
 	TrafficHistory    []TrafficSample        `json:"traffic_history"`
-	Tunnels           []ProfileTunnelStatus  `json:"tunnels,omitempty"`
+	Tunnels           []ProfileTunnelStatus  `json:"tunnels"`
 	RunningTunnels    int                    `json:"running_tunnels"`
 	ConnectedTunnels  int                    `json:"connected_tunnels"`
 }

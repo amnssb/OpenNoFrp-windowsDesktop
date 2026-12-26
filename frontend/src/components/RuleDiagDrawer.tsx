@@ -20,8 +20,54 @@ import {
   healthMeta,
 } from '../lib/format';
 
+function extractHostFromAddress(rawAddr: string): string {
+  const trimmed = rawAddr.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('[')) {
+    const endBracket = trimmed.indexOf(']');
+    if (endBracket > 1) {
+      return trimmed.slice(1, endBracket).trim();
+    }
+    return '';
+  }
+  const firstColon = trimmed.indexOf(':');
+  const lastColon = trimmed.lastIndexOf(':');
+  if (firstColon !== -1 && firstColon === lastColon) {
+    return trimmed.slice(0, firstColon).trim();
+  }
+  return trimmed;
+}
+
+export function resolvePublicEndpoint(
+  rule: RuleView,
+  fallbackServerAddr?: string,
+): { host: string; port: number } | null {
+  let host = '';
+  let port = 0;
+
+  if (rule.domains && rule.domains.trim()) {
+    host = rule.domains.split(',')[0]?.trim() || '';
+    port =
+      rule.remote_port > 0
+        ? rule.remote_port
+        : rule.tls_mode && rule.tls_mode !== 'off'
+          ? 443
+          : 80;
+  } else {
+    const rawAddr = (rule.server_address || fallbackServerAddr || '').trim();
+    host = extractHostFromAddress(rawAddr);
+    port = rule.remote_port;
+  }
+
+  if (!host || port <= 0) {
+    return null;
+  }
+  return { host, port };
+}
+
 interface RuleDiagDrawerProps {
   rule: RuleView | null;
+  serverAddress?: string;
   refreshing: boolean;
   isRemoteNode?: boolean;
   onClose: () => void;
@@ -31,6 +77,7 @@ interface RuleDiagDrawerProps {
 
 export function RuleDiagDrawer({
   rule,
+  serverAddress,
   refreshing,
   isRemoteNode = false,
   onClose,
@@ -39,12 +86,14 @@ export function RuleDiagDrawer({
 }: RuleDiagDrawerProps) {
   const titleId = useId();
   const [testingPort, setTestingPort] = useState(false);
-  const [portTestResult, setPortTestResult] = useState<LocalPortTestResult | null>(null);
+  const [portTestResult, setPortTestResult] = useState<
+    (LocalPortTestResult & { label?: string }) | null
+  >(null);
 
   useEffect(() => {
     setPortTestResult(null);
     setTestingPort(false);
-  }, [rule?.id]);
+  }, [rule?.profile_id, rule?.client_id, rule?.id]);
 
   useEffect(() => {
     if (!rule) return;
@@ -58,14 +107,51 @@ export function RuleDiagDrawer({
   if (!rule) return null;
 
   const handleTestPort = async () => {
+    if (rule.protocol === 'udp') {
+      setPortTestResult({
+        reachable: false,
+        latency_ms: 0,
+        error: '纯 UDP 规则不支持 TCP 延迟探测，请检查隧道 RTT 与本地监听表',
+      });
+      return;
+    }
+
+    const pub = resolvePublicEndpoint(rule, serverAddress);
+    if (!pub) {
+      setPortTestResult({
+        reachable: false,
+        latency_ms: 0,
+        error: '未能解析该规则的公网服务器地址',
+      });
+      return;
+    }
+
     setTestingPort(true);
     setPortTestResult(null);
     try {
-      const res = await desktopAPI.TestLocalPort(
-        rule.local_ip || '127.0.0.1',
-        rule.local_port,
-      );
-      setPortTestResult(res);
+      const res = await desktopAPI.TestLocalPort(pub.host, pub.port);
+      if (res.reachable) {
+        setPortTestResult({
+          ...res,
+          label: `公网 ${pub.host}:${pub.port} 可达`,
+        });
+      } else {
+        const localHost = rule.local_ip || '127.0.0.1';
+        let localReachable = false;
+        try {
+          const localRes = await desktopAPI.TestLocalPort(localHost, rule.local_port);
+          localReachable = localRes.reachable;
+        } catch {
+          localReachable = false;
+        }
+        setPortTestResult({
+          reachable: false,
+          latency_ms: 0,
+          error: localReachable
+            ? `公网 ${pub.host}:${pub.port} 不可达（本机 :${rule.local_port} 正常，请检查服务端防火墙或规则状态）`
+            : `公网 ${pub.host}:${pub.port} 不可达（本机 ${localHost}:${rule.local_port} 未监听）`,
+        });
+      }
     } catch (err) {
       setPortTestResult({
         reachable: false,
@@ -244,16 +330,16 @@ export function RuleDiagDrawer({
             </div>
           </div>
 
-          {/* Local port connectivity test */}
+          {/* Public endpoint connectivity & latency test */}
           {!isRemoteNode && (
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-medium text-[var(--muted-foreground)]">
-                  本机端口连通性测试
+                  公网连通性与延迟测试
                 </span>
                 <button
                   type="button"
-                  disabled={testingPort}
+                  disabled={testingPort || rule.protocol === 'udp'}
                   onClick={() => void handleTestPort()}
                   className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-lg btn-secondary cursor-pointer disabled:opacity-60"
                 >
@@ -262,9 +348,14 @@ export function RuleDiagDrawer({
                   ) : (
                     <PlugZap className="w-3 h-3" />
                   )}
-                  <span>{testingPort ? '测试中...' : '测试本机端口连通性'}</span>
+                  <span>{testingPort ? '测试中...' : '测试公网连通性与延迟'}</span>
                 </button>
               </div>
+              {rule.protocol === 'udp' && (
+                <div className="rounded-lg p-2.5 text-xs pill-neutral">
+                  纯 UDP 规则不支持 TCP 延迟探测，请参考隧道 RTT 与上方本机监听表。
+                </div>
+              )}
               {portTestResult && (
                 <div
                   className={`rounded-lg p-2.5 text-xs flex items-center justify-between gap-2 ${
@@ -273,8 +364,8 @@ export function RuleDiagDrawer({
                 >
                   <span className="font-medium">
                     {portTestResult.reachable
-                      ? `本机 ${rule.local_ip || '127.0.0.1'}:${rule.local_port} 可达`
-                      : `连接失败：${portTestResult.error || '端口未响应'}`}
+                      ? portTestResult.label || '公网入口可达'
+                      : portTestResult.error || '端口未响应'}
                   </span>
                   {portTestResult.reachable && (
                     <span className="mono text-[11px] shrink-0">
