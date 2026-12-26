@@ -322,6 +322,36 @@ func dispatchAppMethod(a *App, method string, args []json.RawMessage) (any, bool
 			return nil, true, err
 		}
 		return nil, false, a.RespondTofu(accept)
+	case "StartProfileTunnel":
+		profileID, err := decodeBridgeArg[string](args, 0, true)
+		if err != nil {
+			return nil, true, err
+		}
+		return nil, false, a.StartProfileTunnel(profileID)
+	case "StopProfileTunnel":
+		profileID, err := decodeBridgeArg[string](args, 0, true)
+		if err != nil {
+			return nil, true, err
+		}
+		return nil, false, a.StopProfileTunnel(profileID)
+	case "ReconnectProfileTunnel":
+		profileID, err := decodeBridgeArg[string](args, 0, true)
+		if err != nil {
+			return nil, true, err
+		}
+		return nil, false, a.ReconnectProfileTunnel(profileID)
+	case "RespondProfileTofu":
+		profileID, err := decodeBridgeArg[string](args, 0, false)
+		if err != nil {
+			return nil, true, err
+		}
+		accept, err := decodeBridgeArg[bool](args, 1, true)
+		if err != nil {
+			return nil, true, err
+		}
+		return nil, false, a.RespondProfileTofu(profileID, accept)
+	case "StartAllProfiles":
+		return nil, false, a.StartAllProfiles()
 
 	case "ListProfiles":
 		res, err := a.ListProfiles()

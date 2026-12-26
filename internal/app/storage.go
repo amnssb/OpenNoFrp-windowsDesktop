@@ -307,6 +307,19 @@ func (s *DesktopStore) ActiveProfile() (Profile, storedProfileMeta) {
 	return s.hydrateProfile(meta), meta
 }
 
+// GetProfile returns a hydrated profile and its stored metadata by ID.
+func (s *DesktopStore) GetProfile(id string) (Profile, storedProfileMeta, bool) {
+	s.mu.RLock()
+	idx := s.findProfileLocked(id)
+	if idx < 0 {
+		s.mu.RUnlock()
+		return Profile{}, storedProfileMeta{}, false
+	}
+	meta := s.data.Profiles[idx]
+	s.mu.RUnlock()
+	return s.hydrateProfile(meta), meta, true
+}
+
 // SetActiveProfile switches the active profile ID.
 func (s *DesktopStore) SetActiveProfile(id string) (Profile, error) {
 	s.mu.Lock()
@@ -486,6 +499,15 @@ func (s *DesktopStore) DeleteProfile(id string) error {
 	s.data.Profiles = append(s.data.Profiles[:idx], s.data.Profiles[idx+1:]...)
 	if s.data.Preferences.ActiveProfile == id {
 		s.data.Preferences.ActiveProfile = s.data.Profiles[0].ID
+	}
+	if len(s.data.Preferences.EnabledProfiles) > 0 {
+		filtered := make([]string, 0, len(s.data.Preferences.EnabledProfiles))
+		for _, pid := range s.data.Preferences.EnabledProfiles {
+			if pid != id {
+				filtered = append(filtered, pid)
+			}
+		}
+		s.data.Preferences.EnabledProfiles = filtered
 	}
 	return s.saveLocked()
 }

@@ -156,3 +156,75 @@ func TestApp_ModeSwitchStopsInProcessTunnel(t *testing.T) {
 		t.Fatalf("expected RuntimeModeService & DaemonConnected=true, got (%+v, %v)", ovService, err)
 	}
 }
+
+func TestEngine_MultiProfileConcurrentTunnels(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	cfgA := filepath.Join(dirA, "client.toml")
+	cfgB := filepath.Join(dirB, "client.toml")
+
+	for _, tc := range []struct {
+		path string
+		port int
+	}{
+		{cfgA, 1},
+		{cfgB, 2},
+	} {
+		if err := config.Save(tc.path, &config.Config{
+			Server: config.ServerConfig{
+				Addr:                "127.0.0.1",
+				Port:                tc.port,
+				Token:               "onfr_test_multi",
+				Fingerprint:         testValidFingerprint,
+				ReconnectMinSeconds: 1,
+				ReconnectMaxSeconds: 5,
+			},
+		}); err != nil {
+			t.Fatalf("config.Save(%s): %v", tc.path, err)
+		}
+	}
+
+	eng := NewEngine(EngineOptions{})
+	defer eng.Close()
+
+	if err := eng.StartProfileTunnel("prof-a", "Node A", cfgA, dirA); err != nil {
+		t.Fatalf("StartProfileTunnel prof-a: %v", err)
+	}
+	if err := eng.StartProfileTunnel("prof-b", "Node B", cfgB, dirB); err != nil {
+		t.Fatalf("StartProfileTunnel prof-b: %v", err)
+	}
+
+	running := eng.RunningProfiles()
+	if len(running) != 2 || running[0] != "prof-a" || running[1] != "prof-b" {
+		t.Fatalf("RunningProfiles = %v, want [prof-a prof-b]", running)
+	}
+
+	ov := eng.OverviewStatus(platform.ServiceStatus{}, Profile{ID: "prof-a", Name: "Node A"}, RuntimeModePortable, false)
+	if ov.RunningTunnels != 2 || len(ov.Tunnels) != 2 {
+		t.Fatalf("OverviewStatus = (running=%d, tunnels=%d), want 2", ov.RunningTunnels, len(ov.Tunnels))
+	}
+
+	eng.SetPrimaryProfile("prof-b")
+	gotCfg, _ := eng.CurrentPaths()
+	if gotCfg != cfgB {
+		t.Fatalf("CurrentPaths after SetPrimaryProfile(prof-b) = %q, want %q", gotCfg, cfgB)
+	}
+	if len(eng.RunningProfiles()) != 2 {
+		t.Fatalf("SetPrimaryProfile must not stop running tunnels")
+	}
+
+	if err := eng.StopProfileTunnel("prof-a"); err != nil {
+		t.Fatalf("StopProfileTunnel(prof-a): %v", err)
+	}
+	running = eng.RunningProfiles()
+	if len(running) != 1 || running[0] != "prof-b" {
+		t.Fatalf("RunningProfiles after stopping prof-a = %v, want [prof-b]", running)
+	}
+
+	if err := eng.StopAllTunnels(); err != nil {
+		t.Fatalf("StopAllTunnels: %v", err)
+	}
+	if len(eng.RunningProfiles()) != 0 {
+		t.Fatalf("expected 0 running profiles after StopAllTunnels, got %v", eng.RunningProfiles())
+	}
+}

@@ -133,6 +133,7 @@ export interface DesktopPreferences {
   auto_start_tray: boolean;
   close_to_tray: boolean;
   active_profile: string;
+  enabled_profiles?: string[];
   preferred_mode: PreferredRuntimeMode;
   wintun_verbose: boolean;
   language?: 'zh-CN' | 'en-US';
@@ -153,9 +154,36 @@ export interface TrafficSample {
 }
 
 export interface TofuChallenge {
+  profile_id?: string;
+  profile_name?: string;
   address: string;
   fingerprint: string;
   pending: boolean;
+}
+
+export interface ProfileTunnelStatus {
+  profile_id: string;
+  profile_name: string;
+  config_path?: string;
+  state_dir?: string;
+  tunnel_state: TunnelState;
+  state_message?: string;
+  server_address?: string;
+  server_version?: string;
+  client_id?: string;
+  fingerprint?: string;
+  capabilities?: string[] | null;
+  rtt_ms: number;
+  uptime_seconds: number;
+  connected_at?: number;
+  rule_count: number;
+  active_connections: number;
+  total_bytes_in: number;
+  total_bytes_out: number;
+  rate_in_bps: number;
+  rate_out_bps: number;
+  strict_source_ip: boolean;
+  tofu?: TofuChallenge | null;
 }
 
 export interface OverviewStatus {
@@ -191,10 +219,16 @@ export interface OverviewStatus {
   service: ServiceStatus;
   tofu?: TofuChallenge | null;
   traffic_history?: TrafficSample[] | null;
+  tunnels?: ProfileTunnelStatus[];
+  running_tunnels?: number;
+  connected_tunnels?: number;
 }
 
 export interface RuleView {
   id: number;
+  profile_id?: string;
+  profile_name?: string;
+  server_address?: string;
   client_id?: string;
   name: string;
   protocol: string;

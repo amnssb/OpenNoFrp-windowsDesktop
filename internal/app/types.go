@@ -79,13 +79,14 @@ type DesktopPreferences struct {
 	ActiveProfile   string `json:"active_profile"`
 	PreferredMode   string `json:"preferred_mode"`   // "auto", "service", "portable"
 	WintunVerbose   bool   `json:"wintun_verbose"`
-	Language        string `json:"language,omitempty"`
-	FontSize        string `json:"font_size,omitempty"`
-	WindowWidth     int    `json:"window_width,omitempty"`
-	WindowHeight    int    `json:"window_height,omitempty"`
-	WindowX         int    `json:"window_x,omitempty"`
-	WindowY         int    `json:"window_y,omitempty"`
-	WindowMaximised bool   `json:"window_maximised,omitempty"`
+	Language        string   `json:"language,omitempty"`
+	FontSize        string   `json:"font_size,omitempty"`
+	WindowWidth     int      `json:"window_width,omitempty"`
+	WindowHeight    int      `json:"window_height,omitempty"`
+	WindowX         int      `json:"window_x,omitempty"`
+	WindowY         int      `json:"window_y,omitempty"`
+	WindowMaximised bool     `json:"window_maximised,omitempty"`
+	EnabledProfiles []string `json:"enabled_profiles,omitempty"`
 }
 
 // TrafficSample is one per-second throughput datapoint.
@@ -99,9 +100,37 @@ type TrafficSample struct {
 
 // TofuChallenge is raised when no fingerprint is configured and the server presents a new TLS certificate.
 type TofuChallenge struct {
+	ProfileID   string `json:"profile_id,omitempty"`
+	ProfileName string `json:"profile_name,omitempty"`
 	Address     string `json:"address"`
 	Fingerprint string `json:"fingerprint"`
 	Pending     bool   `json:"pending"`
+}
+
+// ProfileTunnelStatus describes the live connection and traffic state of one profile's tunnel.
+type ProfileTunnelStatus struct {
+	ProfileID         string         `json:"profile_id"`
+	ProfileName       string         `json:"profile_name"`
+	ConfigPath        string         `json:"config_path,omitempty"`
+	StateDir          string         `json:"state_dir,omitempty"`
+	TunnelState       TunnelState    `json:"tunnel_state"`
+	StateMessage      string         `json:"state_message,omitempty"`
+	ServerAddress     string         `json:"server_address,omitempty"`
+	ServerVersion     string         `json:"server_version,omitempty"`
+	ClientID          string         `json:"client_id,omitempty"`
+	Fingerprint       string         `json:"fingerprint,omitempty"`
+	Capabilities      []string       `json:"capabilities,omitempty"`
+	RTTMs             int64          `json:"rtt_ms"`
+	UptimeSeconds     int64          `json:"uptime_seconds"`
+	ConnectedAt       int64          `json:"connected_at,omitempty"`
+	RuleCount         int            `json:"rule_count"`
+	ActiveConnections int64          `json:"active_connections"`
+	TotalBytesIn      uint64         `json:"total_bytes_in"`
+	TotalBytesOut     uint64         `json:"total_bytes_out"`
+	RateInBps         uint64         `json:"rate_in_bps"`
+	RateOutBps        uint64         `json:"rate_out_bps"`
+	StrictSourceIP    bool           `json:"strict_source_ip"`
+	Tofu              *TofuChallenge `json:"tofu,omitempty"`
 }
 
 // OverviewStatus aggregates live runtime telemetry for the overview dashboard & header.
@@ -138,11 +167,17 @@ type OverviewStatus struct {
 	Service           platform.ServiceStatus `json:"service"`
 	Tofu              *TofuChallenge         `json:"tofu,omitempty"`
 	TrafficHistory    []TrafficSample        `json:"traffic_history"`
+	Tunnels           []ProfileTunnelStatus  `json:"tunnels,omitempty"`
+	RunningTunnels    int                    `json:"running_tunnels"`
+	ConnectedTunnels  int                    `json:"connected_tunnels"`
 }
 
 // RuleView merges a pushed RulesSnapshot rule with live local traffic, source-IP diagnostics, and optional Panel API metadata.
 type RuleView struct {
 	ID               int64                    `json:"id"`
+	ProfileID        string                   `json:"profile_id,omitempty"`
+	ProfileName      string                   `json:"profile_name,omitempty"`
+	ServerAddress    string                   `json:"server_address,omitempty"`
 	ClientID         string                   `json:"client_id,omitempty"`
 	Name             string                   `json:"name"`
 	Protocol         string                   `json:"protocol"`

@@ -11,6 +11,20 @@ import (
 
 type platformSource struct{}
 
+func (p *platformSource) wintunInfo() (bool, string, string) {
+	return false, "", ""
+}
+
+func (p *platformSource) close() error { return nil }
+
+// WintunInfo always reports inactive on non-Windows platforms.
+func (s *SharedSource) WintunInfo() (bool, string, string) {
+	return false, "", ""
+}
+
+// Close releases platform-specific source-IP resources (no-op on non-Windows platforms).
+func (s *SharedSource) Close() error { return nil }
+
 // WintunInfo always reports inactive on non-Windows platforms.
 func (r *Reconciler) WintunInfo() (active bool, adapterName string, adapterIP string) {
 	return false, "", ""

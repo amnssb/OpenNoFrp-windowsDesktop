@@ -63,10 +63,11 @@ type App struct {
 	emitFn           func(eventName string, payload any)
 	trayUpdateFn     func(platform.TrayState)
 	trayState        platform.TrayState
-	runtimeMode      RuntimeMode
-	daemonConn       bool
-	daemonActiveProf *IPCActiveProfileResponse
-	ipcFailCount     int
+	runtimeMode       RuntimeMode
+	daemonConn        bool
+	daemonActiveProf  *IPCActiveProfileResponse
+	daemonActiveProfs map[string]IPCActiveProfileResponse
+	ipcFailCount      int
 	sseCancel        context.CancelFunc
 	sseRunning       bool
 	sseGen           uint64
@@ -119,8 +120,9 @@ func NewApp(opts AppOptions) (*App, error) {
 		httpClient:  opts.HTTPClient,
 		selectDirFn: opts.SelectDirFn,
 		saveFileFn:  opts.SaveFileFn,
-		runtimeMode: RuntimeModePortable,
-		subs:        make(map[uint64]chan EventEnvelope),
+		runtimeMode:       RuntimeModePortable,
+		daemonActiveProfs: make(map[string]IPCActiveProfileResponse),
+		subs:              make(map[uint64]chan EventEnvelope),
 	}, nil
 }
 
@@ -277,18 +279,20 @@ func (a *App) ShouldCloseToTray() bool {
 	return a.store.GetPreferences().CloseToTray
 }
 
-// ToggleTunnel starts the tunnel when stopped/errored, or stops it when running/connecting.
+// ToggleTunnel starts the tunnel(s) when stopped/errored, or stops all when any tunnel is running.
 func (a *App) ToggleTunnel() error {
 	ov, err := a.GetOverview()
 	if err != nil {
 		return a.StartTunnel()
 	}
-	switch ov.TunnelState {
-	case TunnelStateStopped, TunnelStateError, TunnelStateAuthFailed:
-		return a.StartTunnel()
-	default:
+	if ov.RunningTunnels > 0 || (ov.TunnelState != TunnelStateStopped && ov.TunnelState != TunnelStateError && ov.TunnelState != TunnelStateAuthFailed) {
 		return a.StopTunnel()
 	}
+	prefs := a.store.GetPreferences()
+	if len(prefs.EnabledProfiles) > 0 {
+		return a.StartAllProfiles()
+	}
+	return a.StartTunnel()
 }
 
 // ToggleVPN disconnects Temporary VPN if active, or connects the first non-expired saved lease.
@@ -363,6 +367,14 @@ func (a *App) refreshDaemonConnection(parentCtx context.Context) {
 		if ap, err := a.ipcProxy.GetActiveProfile(probeCtx); err == nil {
 			activeProfCopy = &ap
 		}
+		activeProfsMap := make(map[string]IPCActiveProfileResponse)
+		if aps, err := a.ipcProxy.GetActiveProfiles(probeCtx); err == nil {
+			for _, ap := range aps {
+				if ap.ProfileID != "" {
+					activeProfsMap[ap.ProfileID] = ap
+				}
+			}
+		}
 
 		a.mu.Lock()
 		if a.daemonConn && a.sseRunning {
@@ -372,6 +384,7 @@ func (a *App) refreshDaemonConnection(parentCtx context.Context) {
 		a.daemonConn = true
 		a.runtimeMode = RuntimeModeService
 		a.daemonActiveProf = activeProfCopy
+		a.daemonActiveProfs = activeProfsMap
 		a.ipcFailCount = 0
 		if a.sseCancel != nil {
 			a.sseCancel()
@@ -414,6 +427,7 @@ func (a *App) disconnectDaemonMode() {
 	a.daemonConn = false
 	a.runtimeMode = RuntimeModePortable
 	a.daemonActiveProf = nil
+	a.daemonActiveProfs = nil
 	a.ipcFailCount = 0
 	a.sseRunning = false
 	if a.sseCancel != nil {
@@ -443,6 +457,7 @@ func (a *App) runDaemonSSERelay(ctx context.Context, gen uint64) {
 		a.daemonConn = false
 		a.runtimeMode = RuntimeModePortable
 		a.daemonActiveProf = nil
+		a.daemonActiveProfs = nil
 	}
 	a.mu.Unlock()
 
@@ -515,14 +530,62 @@ func (a *App) emitCurrentVPN() {
 
 func (a *App) enrichOverview(ov OverviewStatus) OverviewStatus {
 	prof, _ := a.store.ActiveProfile()
+	allProfiles := a.store.ListProfiles()
+	profByID := make(map[string]Profile, len(allProfiles))
+	for _, p := range allProfiles {
+		profByID[p.ID] = p
+	}
+
 	a.mu.RLock()
 	mode := a.runtimeMode
 	daemonConn := a.daemonConn
 	daemonProf := a.daemonActiveProf
+	daemonProfs := a.daemonActiveProfs
 	a.mu.RUnlock()
 
 	ov.RuntimeMode = mode
 	ov.DaemonConnected = daemonConn
+
+	for i := range ov.Tunnels {
+		t := &ov.Tunnels[i]
+		if sp, ok := profByID[t.ProfileID]; ok {
+			if t.ProfileName == "" {
+				t.ProfileName = sp.Name
+			}
+			if t.ClientID == "" && sp.ClientID != "" {
+				t.ClientID = sp.ClientID
+			}
+			if t.Fingerprint == "" && sp.Fingerprint != "" {
+				t.Fingerprint = sp.Fingerprint
+			}
+		}
+		if daemonConn && mode == RuntimeModeService && daemonProfs != nil {
+			if dp, ok := daemonProfs[t.ProfileID]; ok {
+				if t.ProfileName == "" && dp.ProfileName != "" {
+					t.ProfileName = dp.ProfileName
+				}
+				if t.ServerAddress == "" && dp.ServerAddr != "" {
+					port := dp.ServerPort
+					if port <= 0 {
+						port = 17000
+					}
+					t.ServerAddress = net.JoinHostPort(dp.ServerAddr, strconv.Itoa(port))
+				}
+				if t.ClientID == "" && dp.ClientID != "" {
+					t.ClientID = dp.ClientID
+				}
+				if t.Fingerprint == "" && dp.Fingerprint != "" {
+					t.Fingerprint = dp.Fingerprint
+				}
+			}
+		}
+	}
+
+	if ov.Tofu != nil && ov.Tofu.ProfileName == "" && ov.Tofu.ProfileID != "" {
+		if sp, ok := profByID[ov.Tofu.ProfileID]; ok {
+			ov.Tofu.ProfileName = sp.Name
+		}
+	}
 
 	if daemonConn && mode == RuntimeModeService && daemonProf != nil {
 		if ov.ActiveProfileID == "" && daemonProf.ProfileID != "" {
@@ -645,6 +708,17 @@ func (a *App) GetOverview() (OverviewStatus, error) {
 				a.daemonActiveProf = &ap
 				a.mu.Unlock()
 			}
+			if aps, apsErr := a.ipcProxy.GetActiveProfiles(ctx); apsErr == nil {
+				m := make(map[string]IPCActiveProfileResponse, len(aps))
+				for _, ap := range aps {
+					if ap.ProfileID != "" {
+						m[ap.ProfileID] = ap
+					}
+				}
+				a.mu.Lock()
+				a.daemonActiveProfs = m
+				a.mu.Unlock()
+			}
 			st.Service = svc
 			return a.enrichOverview(st), nil
 		}
@@ -686,6 +760,10 @@ func (a *App) RefreshRuleDiagnostics() ([]RuleView, error) {
 // 4. StartTunnel starts the control tunnel for the active profile.
 func (a *App) StartTunnel() error {
 	prof, _ := a.store.ActiveProfile()
+	return a.startProfile(prof)
+}
+
+func (a *App) startProfile(prof Profile) error {
 	if strings.TrimSpace(prof.ConfigPath) == "" {
 		return errors.New("当前配置档案缺少配置文件路径")
 	}
@@ -705,10 +783,10 @@ func (a *App) StartTunnel() error {
 		a.noteDaemonIPCSuccess()
 		return nil
 	}
-	return a.engine.StartTunnel(prof.ConfigPath, prof.StateDir)
+	return a.engine.StartProfileTunnel(prof.ID, prof.Name, prof.ConfigPath, prof.StateDir)
 }
 
-// 5. StopTunnel stops the active control tunnel.
+// 5. StopTunnel stops all active control tunnels.
 func (a *App) StopTunnel() error {
 	if a.isDaemonConnected() {
 		ctx, cancel := context.WithTimeout(a.baseCtx(), 8*time.Second)
@@ -719,10 +797,10 @@ func (a *App) StopTunnel() error {
 		}
 		return err
 	}
-	return a.engine.StopTunnel()
+	return a.engine.StopAllTunnels()
 }
 
-// 6. ReconnectTunnel triggers an immediate tunnel reconnect.
+// 6. ReconnectTunnel triggers an immediate tunnel reconnect on the primary tunnel.
 func (a *App) ReconnectTunnel() error {
 	prof, _ := a.store.ActiveProfile()
 	if a.isDaemonConnected() {
@@ -735,7 +813,7 @@ func (a *App) ReconnectTunnel() error {
 		return nil
 	}
 	if err := a.engine.ReconnectTunnel(); err != nil && prof.ConfigPath != "" {
-		return a.engine.StartTunnel(prof.ConfigPath, prof.StateDir)
+		return a.engine.StartProfileTunnel(prof.ID, prof.Name, prof.ConfigPath, prof.StateDir)
 	}
 	return nil
 }
@@ -748,6 +826,89 @@ func (a *App) RespondTofu(accept bool) error {
 		return a.ipcProxy.RespondTofu(ctx, accept)
 	}
 	return a.engine.RespondTofu(accept)
+}
+
+// StartProfileTunnel starts the control tunnel for the given profileID without stopping other profiles.
+func (a *App) StartProfileTunnel(profileID string) error {
+	prof, _, ok := a.store.GetProfile(profileID)
+	if !ok {
+		return fmt.Errorf("未找到配置档案 %q", profileID)
+	}
+	return a.startProfile(prof)
+}
+
+// StopProfileTunnel stops only the specified profile's control tunnel.
+func (a *App) StopProfileTunnel(profileID string) error {
+	if a.isDaemonConnected() {
+		ctx, cancel := context.WithTimeout(a.baseCtx(), 8*time.Second)
+		defer cancel()
+		err := a.ipcProxy.StopProfileTunnel(ctx, profileID)
+		if err == nil {
+			a.noteDaemonIPCSuccess()
+		}
+		return err
+	}
+	return a.engine.StopProfileTunnel(profileID)
+}
+
+// ReconnectProfileTunnel reconnects only the specified profile's control tunnel.
+func (a *App) ReconnectProfileTunnel(profileID string) error {
+	prof, _, ok := a.store.GetProfile(profileID)
+	if !ok {
+		return fmt.Errorf("未找到配置档案 %q", profileID)
+	}
+	if a.isDaemonConnected() {
+		ctx, cancel := context.WithTimeout(a.baseCtx(), 8*time.Second)
+		defer cancel()
+		if err := a.ipcProxy.ReconnectProfileTunnel(ctx, profileID); err != nil {
+			return a.startProfile(prof)
+		}
+		a.noteDaemonIPCSuccess()
+		return nil
+	}
+	if err := a.engine.ReconnectProfileTunnel(profileID); err != nil && prof.ConfigPath != "" {
+		return a.engine.StartProfileTunnel(prof.ID, prof.Name, prof.ConfigPath, prof.StateDir)
+	}
+	return nil
+}
+
+// RespondProfileTofu approves or rejects a pending TOFU prompt for the given profileID.
+func (a *App) RespondProfileTofu(profileID string, accept bool) error {
+	if a.isDaemonConnected() {
+		ctx, cancel := context.WithTimeout(a.baseCtx(), 5*time.Second)
+		defer cancel()
+		return a.ipcProxy.RespondProfileTofu(ctx, profileID, accept)
+	}
+	return a.engine.RespondProfileTofu(profileID, accept)
+}
+
+// StartAllProfiles starts all enabled profiles (or all configured profiles if EnabledProfiles is empty).
+func (a *App) StartAllProfiles() error {
+	prefs := a.store.GetPreferences()
+	var targets []Profile
+	if len(prefs.EnabledProfiles) > 0 {
+		for _, id := range prefs.EnabledProfiles {
+			if p, _, ok := a.store.GetProfile(id); ok && strings.TrimSpace(p.ServerAddr) != "" && strings.TrimSpace(p.ConfigPath) != "" {
+				targets = append(targets, p)
+			}
+		}
+	} else {
+		for _, p := range a.store.ListProfiles() {
+			if strings.TrimSpace(p.ServerAddr) != "" && strings.TrimSpace(p.ConfigPath) != "" {
+				targets = append(targets, p)
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return errors.New("没有可启动的配置档案")
+	}
+	var firstErr error
+	for _, p := range targets {
+		if err := a.startProfile(p); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // 8. ListProfiles returns all saved connection profiles hydrated from disk.
@@ -769,8 +930,9 @@ func (a *App) SaveProfile(req ProfileUpdateRequest) (Profile, error) {
 	return prof, nil
 }
 
-// 10. DeleteProfile removes a saved profile metadata entry.
+// 10. DeleteProfile stops any running tunnel for the profile and removes its saved metadata entry.
 func (a *App) DeleteProfile(id string) error {
+	_ = a.StopProfileTunnel(id)
 	if err := a.store.DeleteProfile(id); err != nil {
 		return err
 	}
@@ -778,27 +940,13 @@ func (a *App) DeleteProfile(id string) error {
 	return nil
 }
 
-// 11. ActivateProfile switches the active profile and restarts the tunnel if it was active.
+// 11. ActivateProfile switches the focused active profile without interrupting running tunnels.
 func (a *App) ActivateProfile(id string) (OverviewStatus, error) {
-	wasRunning := false
-	if cur, err := a.GetOverview(); err == nil && cur.TunnelState != TunnelStateStopped {
-		wasRunning = true
-	}
-
-	prof, err := a.store.SetActiveProfile(id)
-	if err != nil {
+	if _, err := a.store.SetActiveProfile(id); err != nil {
 		return OverviewStatus{}, err
 	}
+	a.engine.SetPrimaryProfile(id)
 
-	if wasRunning {
-		if prof.ServerAddr == "" || prof.ConfigPath == "" {
-			_ = a.StopTunnel()
-		} else {
-			if err := a.StartTunnel(); err != nil {
-				return OverviewStatus{}, err
-			}
-		}
-	}
 	ov, err := a.GetOverview()
 	if err == nil {
 		a.dispatchEvent(EventEnvelope{Type: "status", Timestamp: time.Now(), Payload: ov})

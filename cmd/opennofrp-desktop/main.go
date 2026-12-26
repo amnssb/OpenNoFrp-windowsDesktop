@@ -202,15 +202,42 @@ func runDaemonCommand(args []string) error {
 		}
 	}
 
-	bootCfg := resolvedCfg
-	if activeRaw, err := os.ReadFile(filepath.Join(resolvedState, "active-profile.json")); err == nil {
-		var meta struct {
-			ConfigPath string `json:"config_path"`
+	type bootProfile struct {
+		ProfileID   string `json:"profile_id"`
+		ProfileName string `json:"profile_name"`
+		ConfigPath  string `json:"config_path"`
+	}
+	var bootProfiles []bootProfile
+	if profilesRaw, err := os.ReadFile(filepath.Join(resolvedState, "active-profiles.json")); err == nil {
+		var list struct {
+			Profiles []bootProfile `json:"profiles"`
 		}
-		if json.Unmarshal(activeRaw, &meta) == nil && strings.TrimSpace(meta.ConfigPath) != "" {
-			if ok, pathErr := winsec.IsPathWithinDir(meta.ConfigPath, resolvedState); pathErr == nil && ok {
-				if info, statErr := os.Stat(meta.ConfigPath); statErr == nil && !info.IsDir() {
-					bootCfg = meta.ConfigPath
+		if json.Unmarshal(profilesRaw, &list) == nil && len(list.Profiles) > 0 {
+			for _, p := range list.Profiles {
+				cfg := strings.TrimSpace(p.ConfigPath)
+				if cfg == "" {
+					continue
+				}
+				if ok, pathErr := winsec.IsPathWithinDir(cfg, resolvedState); pathErr == nil && ok {
+					if info, statErr := os.Stat(cfg); statErr == nil && !info.IsDir() {
+						bootProfiles = append(bootProfiles, p)
+					}
+				}
+			}
+		}
+	}
+
+	bootCfg := resolvedCfg
+	if len(bootProfiles) == 0 {
+		if activeRaw, err := os.ReadFile(filepath.Join(resolvedState, "active-profile.json")); err == nil {
+			var meta struct {
+				ConfigPath string `json:"config_path"`
+			}
+			if json.Unmarshal(activeRaw, &meta) == nil && strings.TrimSpace(meta.ConfigPath) != "" {
+				if ok, pathErr := winsec.IsPathWithinDir(meta.ConfigPath, resolvedState); pathErr == nil && ok {
+					if info, statErr := os.Stat(meta.ConfigPath); statErr == nil && !info.IsDir() {
+						bootCfg = meta.ConfigPath
+					}
 				}
 			}
 		}
@@ -254,8 +281,15 @@ func runDaemonCommand(args []string) error {
 			}
 		}
 
-		// Auto-start tunnel if client.toml already exists and is valid.
-		if info, statErr := os.Stat(bootCfg); statErr == nil && !info.IsDir() {
+		// Auto-start configured profile tunnels if available; otherwise fall back to bootCfg.
+		if len(bootProfiles) > 0 {
+			for _, p := range bootProfiles {
+				if startErr := engine.StartProfileTunnel(p.ProfileID, p.ProfileName, p.ConfigPath, resolvedState); startErr != nil {
+					engine.Logger().Warn("daemon did not auto-start profile tunnel",
+						"profile", p.ProfileID, "config", p.ConfigPath, "error", startErr)
+				}
+			}
+		} else if info, statErr := os.Stat(bootCfg); statErr == nil && !info.IsDir() {
 			if startErr := engine.StartTunnel(bootCfg, resolvedState); startErr != nil {
 				engine.Logger().Warn("daemon did not auto-start tunnel; waiting for UI configuration",
 					"config", bootCfg, "error", startErr)

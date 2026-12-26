@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"opennofrp-windowsdesktop/internal/core/config"
@@ -58,6 +59,14 @@ type daemonActiveProfileFile struct {
 	ConfigPath  string `json:"config_path"`
 }
 
+type daemonActiveProfilesFile struct {
+	Profiles []daemonActiveProfileFile `json:"profiles"`
+}
+
+type ipcProfileActionRequest struct {
+	ProfileID string `json:"profile_id,omitempty"`
+}
+
 var validIPCProfileIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
 // IPCHealthResponse is returned by GET /local/v1/health on the local daemon IPC server.
@@ -77,7 +86,8 @@ type ipcStartTunnelRequest struct {
 }
 
 type ipcTofuRequest struct {
-	Accept bool `json:"accept"`
+	ProfileID string `json:"profile_id,omitempty"`
+	Accept    bool   `json:"accept"`
 }
 
 type ipcVPNConnectRequest struct {
@@ -113,6 +123,7 @@ func NewLocalIPCServerWithOptions(engine *Engine, svcMgr platform.ServiceManager
 	}
 	allowedStateDir := strings.TrimSpace(opts.AllowedStateDir)
 	allowedCfgPath := strings.TrimSpace(opts.AllowedConfigPath)
+	var activeProfilesMu sync.Mutex
 
 	mux := http.NewServeMux()
 
@@ -191,12 +202,16 @@ func NewLocalIPCServerWithOptions(engine *Engine, svcMgr platform.ServiceManager
 					writeIPCError(w, http.StatusInternalServerError, "failed to persist profile configuration")
 					return
 				}
-				activeMeta, _ := json.MarshalIndent(daemonActiveProfileFile{
+				entry := daemonActiveProfileFile{
 					ProfileID:   profileID,
 					ProfileName: strings.TrimSpace(req.ProfileName),
 					ConfigPath:  cfgPath,
-				}, "", "  ")
+				}
+				activeProfilesMu.Lock()
+				activeMeta, _ := json.MarshalIndent(entry, "", "  ")
 				_ = writePrivateFileAtomic(filepath.Join(allowedStateDir, "active-profile.json"), activeMeta)
+				_ = upsertActiveProfileFile(allowedStateDir, entry)
+				activeProfilesMu.Unlock()
 				stateDir = allowedStateDir
 			} else {
 				if cfgPath == "" {
@@ -216,12 +231,32 @@ func NewLocalIPCServerWithOptions(engine *Engine, svcMgr platform.ServiceManager
 						return
 					}
 				}
+				if profileID != "" {
+					if !validIPCProfileIDRe.MatchString(profileID) {
+						writeIPCError(w, http.StatusBadRequest, "invalid profile_id")
+						return
+					}
+					activeProfilesMu.Lock()
+					_ = upsertActiveProfileFile(allowedStateDir, daemonActiveProfileFile{
+						ProfileID:   profileID,
+						ProfileName: strings.TrimSpace(req.ProfileName),
+						ConfigPath:  cfgPath,
+					})
+					activeProfilesMu.Unlock()
+				}
 			}
 		}
 
-		if err := engine.StartTunnel(cfgPath, stateDir); err != nil {
-			writeIPCError(w, http.StatusBadRequest, sanitizeIPCError(err, allowedStateDir, allowedCfgPath))
-			return
+		if profileID != "" {
+			if err := engine.StartProfileTunnel(profileID, strings.TrimSpace(req.ProfileName), cfgPath, stateDir); err != nil {
+				writeIPCError(w, http.StatusBadRequest, sanitizeIPCError(err, allowedStateDir, allowedCfgPath))
+				return
+			}
+		} else {
+			if err := engine.StartTunnel(cfgPath, stateDir); err != nil {
+				writeIPCError(w, http.StatusBadRequest, sanitizeIPCError(err, allowedStateDir, allowedCfgPath))
+				return
+			}
 		}
 		writeIPCJSON(w, http.StatusOK, ipcOKResponse{OK: true})
 	})
@@ -235,14 +270,48 @@ func NewLocalIPCServerWithOptions(engine *Engine, svcMgr platform.ServiceManager
 		writeIPCJSON(w, http.StatusOK, resp)
 	})
 
+	mux.HandleFunc("/local/v1/profiles/active", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeIPCError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		activeProfilesMu.Lock()
+		resp := buildActiveProfilesResponse(engine, allowedStateDir, allowedCfgPath)
+		activeProfilesMu.Unlock()
+		writeIPCJSON(w, http.StatusOK, resp)
+	})
+
 	mux.HandleFunc("/local/v1/tunnel/stop", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeIPCError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
-		if err := engine.StopTunnel(); err != nil {
-			writeIPCError(w, http.StatusInternalServerError, err.Error())
+		var req ipcProfileActionRequest
+		if err := decodeOptionalIPCBody(r.Body, &req); err != nil {
+			writeIPCError(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		profileID := strings.TrimSpace(req.ProfileID)
+		if profileID != "" {
+			if err := engine.StopProfileTunnel(profileID); err != nil {
+				writeIPCError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			if allowedStateDir != "" {
+				activeProfilesMu.Lock()
+				_ = removeActiveProfileFile(allowedStateDir, profileID)
+				activeProfilesMu.Unlock()
+			}
+		} else {
+			if err := engine.StopAllTunnels(); err != nil {
+				writeIPCError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			if allowedStateDir != "" {
+				activeProfilesMu.Lock()
+				_ = clearActiveProfilesFile(allowedStateDir)
+				activeProfilesMu.Unlock()
+			}
 		}
 		writeIPCJSON(w, http.StatusOK, ipcOKResponse{OK: true})
 	})
@@ -252,9 +321,22 @@ func NewLocalIPCServerWithOptions(engine *Engine, svcMgr platform.ServiceManager
 			writeIPCError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
-		if err := engine.ReconnectTunnel(); err != nil {
+		var req ipcProfileActionRequest
+		if err := decodeOptionalIPCBody(r.Body, &req); err != nil {
 			writeIPCError(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		profileID := strings.TrimSpace(req.ProfileID)
+		if profileID != "" {
+			if err := engine.ReconnectProfileTunnel(profileID); err != nil {
+				writeIPCError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		} else {
+			if err := engine.ReconnectTunnel(); err != nil {
+				writeIPCError(w, http.StatusBadRequest, err.Error())
+				return
+			}
 		}
 		writeIPCJSON(w, http.StatusOK, ipcOKResponse{OK: true})
 	})
@@ -269,7 +351,7 @@ func NewLocalIPCServerWithOptions(engine *Engine, svcMgr platform.ServiceManager
 			writeIPCError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if err := engine.RespondTofu(req.Accept); err != nil {
+		if err := engine.RespondProfileTofu(req.ProfileID, req.Accept); err != nil {
 			writeIPCError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -562,6 +644,129 @@ func sanitizeIPCError(err error, allowedStateDir, allowedCfgPath string) string 
 	return msg
 }
 
+func hydrateActiveProfileResponse(meta daemonActiveProfileFile, allowedStateDir, allowedCfgPath string) IPCActiveProfileResponse {
+	resp := IPCActiveProfileResponse{
+		ProfileID:   meta.ProfileID,
+		ProfileName: meta.ProfileName,
+	}
+	if meta.ConfigPath != "" && isAllowedIPCConfigPath(meta.ConfigPath, allowedStateDir, allowedCfgPath) {
+		resp.ConfigPath = meta.ConfigPath
+	}
+	if resp.ConfigPath != "" {
+		if cfg, err := config.Load(resp.ConfigPath); err == nil {
+			resp.ServerAddr = cfg.Server.Addr
+			resp.ServerPort = cfg.Server.Port
+			resp.Fingerprint = cfg.Server.Fingerprint
+		}
+		if creds, err := config.LoadCredentials(config.CredentialsPath(resp.ConfigPath)); err == nil && creds != nil {
+			resp.HasCredentials = true
+			resp.ClientID = creds.ClientID
+			if resp.Fingerprint == "" {
+				resp.Fingerprint = creds.Fingerprint
+			}
+		}
+		if pin, err := config.LoadServerPin(config.ServerPinPath(resp.ConfigPath)); err == nil && pin.Fingerprint != "" {
+			resp.HasServerPin = true
+			if resp.Fingerprint == "" {
+				resp.Fingerprint = pin.Fingerprint
+			}
+		}
+	}
+	return resp
+}
+
+func upsertActiveProfileFile(allowedStateDir string, entry daemonActiveProfileFile) error {
+	path := filepath.Join(allowedStateDir, "active-profiles.json")
+	var data daemonActiveProfilesFile
+	if raw, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(raw, &data)
+	}
+	replaced := false
+	for i, existing := range data.Profiles {
+		if existing.ProfileID == entry.ProfileID {
+			data.Profiles[i] = entry
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		data.Profiles = append(data.Profiles, entry)
+	}
+	raw, err := json.MarshalIndent(data, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writePrivateFileAtomic(path, raw)
+}
+
+func removeActiveProfileFile(allowedStateDir, profileID string) error {
+	path := filepath.Join(allowedStateDir, "active-profiles.json")
+	var data daemonActiveProfilesFile
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return err
+	}
+	filtered := make([]daemonActiveProfileFile, 0, len(data.Profiles))
+	for _, existing := range data.Profiles {
+		if existing.ProfileID != profileID {
+			filtered = append(filtered, existing)
+		}
+	}
+	data.Profiles = filtered
+	out, err := json.MarshalIndent(data, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writePrivateFileAtomic(path, out)
+}
+
+func clearActiveProfilesFile(allowedStateDir string) error {
+	path := filepath.Join(allowedStateDir, "active-profiles.json")
+	raw, err := json.MarshalIndent(daemonActiveProfilesFile{Profiles: []daemonActiveProfileFile{}}, "", "  ")
+	if err != nil {
+		return err
+	}
+	_ = os.Remove(filepath.Join(allowedStateDir, "active-profile.json"))
+	return writePrivateFileAtomic(path, raw)
+}
+
+func buildActiveProfilesResponse(engine *Engine, allowedStateDir, allowedCfgPath string) []IPCActiveProfileResponse {
+	out := make([]IPCActiveProfileResponse, 0)
+	seen := make(map[string]struct{})
+	if allowedStateDir != "" {
+		path := filepath.Join(allowedStateDir, "active-profiles.json")
+		if raw, err := os.ReadFile(path); err == nil {
+			var data daemonActiveProfilesFile
+			if json.Unmarshal(raw, &data) == nil {
+				for _, meta := range data.Profiles {
+					if meta.ProfileID == "" {
+						continue
+					}
+					seen[meta.ProfileID] = struct{}{}
+					out = append(out, hydrateActiveProfileResponse(meta, allowedStateDir, allowedCfgPath))
+				}
+			}
+		}
+	}
+	if engine != nil {
+		ov := engine.OverviewStatus(platform.ServiceStatus{}, Profile{}, RuntimeModeService, true)
+		for _, t := range ov.Tunnels {
+			if _, ok := seen[t.ProfileID]; ok {
+				continue
+			}
+			out = append(out, hydrateActiveProfileResponse(daemonActiveProfileFile{
+				ProfileID:   t.ProfileID,
+				ProfileName: t.ProfileName,
+				ConfigPath:  t.ConfigPath,
+			}, allowedStateDir, allowedCfgPath))
+		}
+	}
+	return out
+}
+
 func buildActiveProfileResponse(engine *Engine, allowedStateDir, allowedCfgPath string) IPCActiveProfileResponse {
 	var resp IPCActiveProfileResponse
 	if allowedStateDir != "" {
@@ -613,6 +818,23 @@ func buildActiveProfileResponse(engine *Engine, allowedStateDir, allowedCfgPath 
 		}
 	}
 	return resp
+}
+
+func decodeOptionalIPCBody(body io.Reader, dst any) error {
+	if body == nil {
+		return nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, 2<<20))
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return fmt.Errorf("invalid JSON body: %w", err)
+	}
+	return nil
 }
 
 func decodeIPCBody(body io.Reader, dst any) error {
@@ -762,19 +984,46 @@ func (p *LocalIPCProxy) GetActiveProfile(ctx context.Context) (IPCActiveProfileR
 	return resp, nil
 }
 
-// StopTunnel instructs the daemon to stop the tunnel.
+// GetActiveProfiles fetches all active profile metadata entries from the daemon.
+func (p *LocalIPCProxy) GetActiveProfiles(ctx context.Context) ([]IPCActiveProfileResponse, error) {
+	var resp []IPCActiveProfileResponse
+	if err := p.doJSON(ctx, http.MethodGet, "/local/v1/profiles/active", nil, &resp); err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		resp = []IPCActiveProfileResponse{}
+	}
+	return resp, nil
+}
+
+// StopTunnel instructs the daemon to stop all running tunnels.
 func (p *LocalIPCProxy) StopTunnel(ctx context.Context) error {
 	return p.doJSON(ctx, http.MethodPost, "/local/v1/tunnel/stop", nil, nil)
 }
 
-// ReconnectTunnel instructs the daemon to reconnect the tunnel.
+// StopProfileTunnel instructs the daemon to stop a single profile's tunnel.
+func (p *LocalIPCProxy) StopProfileTunnel(ctx context.Context, profileID string) error {
+	return p.doJSON(ctx, http.MethodPost, "/local/v1/tunnel/stop", ipcProfileActionRequest{ProfileID: profileID}, nil)
+}
+
+// ReconnectTunnel instructs the daemon to reconnect the primary tunnel.
 func (p *LocalIPCProxy) ReconnectTunnel(ctx context.Context) error {
 	return p.doJSON(ctx, http.MethodPost, "/local/v1/tunnel/reconnect", nil, nil)
+}
+
+// ReconnectProfileTunnel instructs the daemon to reconnect a single profile's tunnel.
+func (p *LocalIPCProxy) ReconnectProfileTunnel(ctx context.Context, profileID string) error {
+	return p.doJSON(ctx, http.MethodPost, "/local/v1/tunnel/reconnect", ipcProfileActionRequest{ProfileID: profileID}, nil)
 }
 
 // RespondTofu resolves an interactive TOFU prompt in the daemon.
 func (p *LocalIPCProxy) RespondTofu(ctx context.Context, accept bool) error {
 	return p.doJSON(ctx, http.MethodPost, "/local/v1/tofu", ipcTofuRequest{Accept: accept}, nil)
+}
+
+// RespondProfileTofu resolves an interactive TOFU prompt for a specific profile in the daemon.
+func (p *LocalIPCProxy) RespondProfileTofu(ctx context.Context, profileID string, accept bool) error {
+	return p.doJSON(ctx, http.MethodPost, "/local/v1/tofu", ipcTofuRequest{ProfileID: profileID, Accept: accept}, nil)
 }
 
 // GetVPNStatus fetches Temporary VPN status from the daemon.

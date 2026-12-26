@@ -44,9 +44,6 @@ type platformSource struct {
 	degradedOnce    sync.Once
 	udpNoticeOnce   sync.Once
 
-	ineligibleMu  sync.Mutex
-	ineligibleLog map[uint32]time.Time
-
 	// 测试注入钩子，生产环境为 nil 时默认使用 windowssource 的真实实现。
 	isElevatedFn func() bool
 	newDialerFn  func(stateDir string, logger *slog.Logger) (windowsSourceDialer, error)
@@ -197,31 +194,35 @@ func (p *platformSource) runInit(initDone chan struct{}, stateDir string, logger
 	return d, nil
 }
 
-func (p *platformSource) shouldLogIneligible(ruleID uint32) bool {
-	p.ineligibleMu.Lock()
-	defer p.ineligibleMu.Unlock()
+func (r *Reconciler) shouldLogIneligible(ruleID uint32) bool {
+	r.ineligibleMu.Lock()
+	defer r.ineligibleMu.Unlock()
 
-	now := p.now()
-	if p.ineligibleLog == nil {
-		p.ineligibleLog = make(map[uint32]time.Time)
+	now := time.Now()
+	if r.source != nil {
+		now = r.source.now()
 	}
-	if last, ok := p.ineligibleLog[ruleID]; ok && now.Sub(last) < ineligibleLogInterval {
+	if r.ineligibleLog == nil {
+		r.ineligibleLog = make(map[uint32]time.Time)
+	}
+	if last, ok := r.ineligibleLog[ruleID]; ok && now.Sub(last) < ineligibleLogInterval {
 		return false
 	}
-	if len(p.ineligibleLog) >= 1024 {
-		for id, ts := range p.ineligibleLog {
+	if len(r.ineligibleLog) >= 1024 {
+		for id, ts := range r.ineligibleLog {
 			if now.Sub(ts) >= ineligibleLogInterval {
-				delete(p.ineligibleLog, id)
+				delete(r.ineligibleLog, id)
 			}
 		}
 	}
-	p.ineligibleLog[ruleID] = now
+	r.ineligibleLog[ruleID] = now
 	return true
 }
 
-// WintunInfo returns the live Wintun source-IP adapter status on Windows.
-func (r *Reconciler) WintunInfo() (active bool, adapterName string, adapterIP string) {
-	p := &r.source
+func (p *platformSource) wintunInfo() (active bool, adapterName string, adapterIP string) {
+	if p == nil {
+		return false, "", ""
+	}
 	p.mu.Lock()
 	d := p.dialer
 	closed := p.closed
@@ -244,10 +245,10 @@ func (r *Reconciler) WintunInfo() (active bool, adapterName string, adapterIP st
 	return true, name, ipStr
 }
 
-// Close 并发安全地关闭已懒加载初始化的 Windows 源 IP 拨号器并清理 Wintun / 防火墙资源。
-// 若初始化正在进行中，Close 会立即标记 closed 并返回，不会持锁阻塞；待初始化完成后会立刻关闭新建拨号器。
-func (r *Reconciler) Close() error {
-	p := &r.source
+func (p *platformSource) close() error {
+	if p == nil {
+		return nil
+	}
 	p.mu.Lock()
 	wasClosed := p.closed
 	p.closed = true
@@ -264,6 +265,40 @@ func (r *Reconciler) Close() error {
 		return dialer.Close()
 	}
 	return nil
+}
+
+// WintunInfo returns the live Wintun source-IP adapter status on Windows.
+func (s *SharedSource) WintunInfo() (bool, string, string) {
+	if s == nil {
+		return false, "", ""
+	}
+	return s.inner.wintunInfo()
+}
+
+// Close 并发安全地关闭共享的 Windows 源 IP 拨号器并清理 Wintun / 防火墙资源。
+func (s *SharedSource) Close() error {
+	if s == nil {
+		return nil
+	}
+	return s.inner.close()
+}
+
+// WintunInfo returns the live Wintun source-IP adapter status on Windows.
+func (r *Reconciler) WintunInfo() (active bool, adapterName string, adapterIP string) {
+	if r == nil || r.source == nil {
+		return false, "", ""
+	}
+	return r.source.wintunInfo()
+}
+
+// Close 并发安全地关闭已懒加载初始化的 Windows 源 IP 拨号器并清理 Wintun / 防火墙资源。
+// 若 Reconciler 使用的是共享源（ownsSource == false），Close 不会关闭共享的拨号器。
+// 若初始化正在进行中，Close 会立即标记 closed 并返回，不会持锁阻塞；待初始化完成后会立刻关闭新建拨号器。
+func (r *Reconciler) Close() error {
+	if r == nil || !r.ownsSource || r.source == nil {
+		return nil
+	}
+	return r.source.close()
 }
 
 func (r *Reconciler) dialPreservingSource(ctx context.Context, rule protocol.Rule, meta protocol.StreamMetadata, target string) (net.Conn, error) {
@@ -320,7 +355,7 @@ func (r *Reconciler) dialPreservingSourceWithReason(ctx context.Context, rule pr
 	conn, err := d.DialTCP(ctx, netip.AddrPortFrom(visitor, meta.ClientPort), netip.AddrPortFrom(backend, rule.LocalPort))
 	if err != nil {
 		if errors.Is(err, windowssource.ErrTargetNotEligible) {
-			if r.source.shouldLogIneligible(uint32(rule.ID)) && r.Logger != nil {
+			if r.shouldLogIneligible(uint32(rule.ID)) && r.Logger != nil {
 				r.Logger.Warn("目标后端不支持 Windows 透明源 IP 保留（需监听 0.0.0.0 / :: 或 Wintun 地址，不能仅绑定 127.0.0.1；也可改用 Proxy Protocol），已回退普通转发",
 					"rule", rule.Name, "rule_id", rule.ID, "target", net.JoinHostPort(rule.LocalIP, fmt.Sprint(rule.LocalPort)), "error", err)
 			}

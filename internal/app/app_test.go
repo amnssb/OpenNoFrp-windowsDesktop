@@ -762,6 +762,11 @@ func TestApp_AllBridgeMethodsBound(t *testing.T) {
 		"StopTunnel":             0,
 		"ReconnectTunnel":        0,
 		"RespondTofu":            1,
+		"StartProfileTunnel":     1,
+		"StopProfileTunnel":      1,
+		"ReconnectProfileTunnel": 1,
+		"RespondProfileTofu":     2,
+		"StartAllProfiles":       0,
 		"ListProfiles":           0,
 		"SaveProfile":            1,
 		"DeleteProfile":          1,
@@ -802,8 +807,8 @@ func TestApp_AllBridgeMethodsBound(t *testing.T) {
 		"PanelSetRuleEnabled":    2,
 		"PanelDeleteRule":        1,
 	}
-	if len(expected) != 46 {
-		t.Fatalf("expected map size = %d, want 46", len(expected))
+	if len(expected) != 51 {
+		t.Fatalf("expected map size = %d, want 51", len(expected))
 	}
 
 	appType := reflect.TypeOf((*App)(nil))
@@ -817,6 +822,85 @@ func TestApp_AllBridgeMethodsBound(t *testing.T) {
 		if gotArgs := m.Type.NumIn() - 1; gotArgs != wantArgs {
 			t.Errorf("*App.%s has %d args, want %d", name, gotArgs, wantArgs)
 		}
+	}
+}
+
+func TestLocalIPC_MultiProfileStartStopAndPersistence(t *testing.T) {
+	var ipcAddr string
+	if runtime.GOOS == "windows" {
+		ipcAddr = fmt.Sprintf(`\\.\pipe\opennofrp-multiprof-test-%d`, time.Now().UnixNano())
+	} else {
+		ipcAddr = filepath.Join(t.TempDir(), "daemon.sock")
+	}
+
+	stateDir := t.TempDir()
+	daemonEngine := NewEngine(EngineOptions{DefaultMode: RuntimeModeService})
+	defer daemonEngine.Close()
+
+	ln, err := platform.ListenLocalIPC(ipcAddr)
+	if err != nil {
+		t.Fatalf("ListenLocalIPC: %v", err)
+	}
+	srv := &http.Server{
+		Handler: NewLocalIPCServerWithOptions(daemonEngine, platform.NewServiceManager(), LocalIPCServerOptions{
+			AllowedStateDir: stateDir,
+		}),
+	}
+	serveErrCh := make(chan error, 1)
+	go func() { serveErrCh <- srv.Serve(ln) }()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		<-serveErrCh
+	}()
+
+	proxy := NewLocalIPCProxy(ipcAddr)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	tomlA := fmt.Sprintf("[server]\naddr = \"127.0.0.1\"\nport = 1\ntoken = \"onfr_a\"\nfingerprint = %q\n", testValidFingerprint)
+	tomlB := fmt.Sprintf("[server]\naddr = \"127.0.0.1\"\nport = 2\ntoken = \"onfr_b\"\nfingerprint = %q\n", testValidFingerprint)
+
+	if err := proxy.StartProfileTunnel(ctx, "prof-a", "Node A", tomlA); err != nil {
+		t.Fatalf("StartProfileTunnel prof-a: %v", err)
+	}
+	if err := proxy.StartProfileTunnel(ctx, "prof-b", "Node B", tomlB); err != nil {
+		t.Fatalf("StartProfileTunnel prof-b: %v", err)
+	}
+
+	active, err := proxy.GetActiveProfiles(ctx)
+	if err != nil || len(active) != 2 {
+		t.Fatalf("GetActiveProfiles = (%+v, %v), want 2 entries", active, err)
+	}
+	st, err := proxy.GetStatus(ctx)
+	if err != nil || st.RunningTunnels != 2 || len(st.Tunnels) != 2 {
+		t.Fatalf("GetStatus = (running=%d, tunnels=%d, err=%v), want 2", st.RunningTunnels, len(st.Tunnels), err)
+	}
+
+	rawPersist, err := os.ReadFile(filepath.Join(stateDir, "active-profiles.json"))
+	if err != nil || !strings.Contains(string(rawPersist), "prof-a") || !strings.Contains(string(rawPersist), "prof-b") {
+		t.Fatalf("expected active-profiles.json to contain both profiles, got (%q, %v)", string(rawPersist), err)
+	}
+
+	if err := proxy.StopProfileTunnel(ctx, "prof-a"); err != nil {
+		t.Fatalf("StopProfileTunnel prof-a: %v", err)
+	}
+	active, err = proxy.GetActiveProfiles(ctx)
+	if err != nil || len(active) != 1 || active[0].ProfileID != "prof-b" {
+		t.Fatalf("GetActiveProfiles after stopping prof-a = (%+v, %v)", active, err)
+	}
+	st, err = proxy.GetStatus(ctx)
+	if err != nil || st.RunningTunnels != 1 {
+		t.Fatalf("GetStatus after stopping prof-a = (running=%d, err=%v), want 1", st.RunningTunnels, err)
+	}
+
+	if err := proxy.StopTunnel(ctx); err != nil {
+		t.Fatalf("StopTunnel (all): %v", err)
+	}
+	active, err = proxy.GetActiveProfiles(ctx)
+	if err != nil || len(active) != 0 {
+		t.Fatalf("GetActiveProfiles after StopTunnel = (%+v, %v), want 0", active, err)
 	}
 }
 

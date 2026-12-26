@@ -5,10 +5,11 @@ import { copyToClipboard, extractErrorMessage } from '../lib/format';
 
 interface TofuModalProps {
   challenge: TofuChallenge | null | undefined;
-  onRespond: (accept: boolean) => Promise<void>;
+  queueTotal?: number;
+  onRespond: (accept: boolean, profileId?: string) => Promise<void>;
 }
 
-export function TofuModal({ challenge, onRespond }: TofuModalProps) {
+export function TofuModal({ challenge, queueTotal = 1, onRespond }: TofuModalProps) {
   const [submitting, setSubmitting] = useState<'accept' | 'reject' | null>(null);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState('');
@@ -34,7 +35,7 @@ export function TofuModal({ challenge, onRespond }: TofuModalProps) {
     setError('');
     setSubmitting(accept ? 'accept' : 'reject');
     try {
-      await onRespond(accept);
+      await onRespond(accept, challenge.profile_id);
     } catch (err) {
       setError(extractErrorMessage(err));
     } finally {
@@ -68,10 +69,22 @@ export function TofuModal({ challenge, onRespond }: TofuModalProps) {
           <div className="w-10 h-10 rounded-xl pill-warning grid place-items-center shrink-0">
             <ShieldAlert className="w-5 h-5" />
           </div>
-          <div className="min-w-0">
-            <h2 id={titleId} className="text-base font-semibold">
-              首次连接 TLS 证书指纹核对 (TOFU)
-            </h2>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2 id={titleId} className="text-base font-semibold">
+                首次连接 TLS 证书指纹核对 (TOFU)
+              </h2>
+              {challenge.profile_name && (
+                <span className="pill-primary text-[11px] px-2 py-0.5 rounded-full font-medium">
+                  {challenge.profile_name}
+                </span>
+              )}
+              {queueTotal > 1 && (
+                <span className="mono pill-warning text-[11px] px-2 py-0.5 rounded-full font-medium">
+                  1 / {queueTotal}
+                </span>
+              )}
+            </div>
             <p className="text-xs text-[var(--muted-foreground)] mt-0.5 leading-relaxed">
               当前配置未预先锁定服务端指纹。为防止中间人攻击，请与 OpenNoFrp 面板或服务端启动日志核对以下 SHA-256 指纹是否完全一致。
             </p>

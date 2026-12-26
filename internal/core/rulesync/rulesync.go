@@ -85,20 +85,50 @@ type Reconciler struct {
 	// OnRulesChanged 在每次 Apply 安装新的规则快照后回调（传入规则列表副本）。
 	OnRulesChanged func(rules []protocol.Rule)
 
-	mu      sync.RWMutex
-	rules   map[uint32]protocol.Rule
-	source  platformSource
+	mu         sync.RWMutex
+	rules      map[uint32]protocol.Rule
+	source     *platformSource
+	ownsSource bool
+
+	ineligibleMu  sync.Mutex
+	ineligibleLog map[uint32]time.Time
 
 	metricsMu sync.RWMutex
 	metrics   map[uint32]*ruleMetricState
 }
 
+// SharedSource 包装平台相关的源 IP 拨号器，使多个 Reconciler 可以共享同一个 Wintun 适配器生命周期。
+type SharedSource struct {
+	inner platformSource
+}
+
+// NewSharedSource 创建一个可传递给 NewWithSource 的 SharedSource。
+func NewSharedSource() *SharedSource { return &SharedSource{} }
+
 func New(logger *slog.Logger, stateDir string) *Reconciler {
 	return &Reconciler{
-		Logger:   logger,
-		StateDir: stateDir,
-		rules:    make(map[uint32]protocol.Rule),
-		metrics:  make(map[uint32]*ruleMetricState),
+		Logger:     logger,
+		StateDir:   stateDir,
+		rules:      make(map[uint32]protocol.Rule),
+		source:     &platformSource{},
+		ownsSource: true,
+		metrics:    make(map[uint32]*ruleMetricState),
+	}
+}
+
+// NewWithSource 创建一个与其它 Reconciler 共享源 IP 拨号器的 Reconciler。
+// 若 shared 为 nil，则回退到 New 创建独立的平台源。
+func NewWithSource(logger *slog.Logger, stateDir string, shared *SharedSource) *Reconciler {
+	if shared == nil {
+		return New(logger, stateDir)
+	}
+	return &Reconciler{
+		Logger:     logger,
+		StateDir:   stateDir,
+		rules:      make(map[uint32]protocol.Rule),
+		source:     &shared.inner,
+		ownsSource: false,
+		metrics:    make(map[uint32]*ruleMetricState),
 	}
 }
 

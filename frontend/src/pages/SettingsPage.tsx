@@ -6,7 +6,9 @@ import {
   FolderOpen,
   HardDrive,
   Loader2,
+  Play,
   Plus,
+  Power,
   RefreshCw,
   RotateCcw,
   Save,
@@ -23,12 +25,13 @@ import type {
   PanelTestResult,
   PreferredRuntimeMode,
   Profile,
+  ProfileTunnelStatus,
   ProfileUpdateRequest,
   ThemePreference,
   UpdateCheckInfo,
 } from '../types';
 import { desktopAPI } from '../lib/bridge';
-import { extractErrorMessage } from '../lib/format';
+import { extractErrorMessage, tunnelStateMeta } from '../lib/format';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 
 interface SettingsPageProps {
@@ -36,11 +39,14 @@ interface SettingsPageProps {
   activeProfileId: string;
   prefs: DesktopPreferences;
   overview: OverviewStatus | null;
+  busyProfiles: Record<string, boolean>;
   updateInfo: UpdateCheckInfo | null;
   checkingUpdate: boolean;
   onProfilesReload: () => Promise<void>;
   onSwitchProfile: (id: string) => Promise<void>;
-  onReconnectTunnel: () => Promise<void>;
+  onStartProfileTunnel: (id: string) => void;
+  onStopProfileTunnel: (id: string) => void;
+  onReconnectProfileTunnel: (id: string) => Promise<void>;
   onSavePreferences: (next: DesktopPreferences) => Promise<void>;
   onCheckUpdate: () => Promise<void>;
   onNotify: (kind: 'success' | 'error' | 'info' | 'warning', message: string) => void;
@@ -105,11 +111,14 @@ export function SettingsPage({
   activeProfileId,
   prefs,
   overview,
+  busyProfiles,
   updateInfo,
   checkingUpdate,
   onProfilesReload,
   onSwitchProfile,
-  onReconnectTunnel,
+  onStartProfileTunnel,
+  onStopProfileTunnel,
+  onReconnectProfileTunnel,
   onSavePreferences,
   onCheckUpdate,
   onNotify,
@@ -145,7 +154,7 @@ export function SettingsPage({
   const [pendingNav, setPendingNav] = useState<
     { type: 'new' } | { type: 'select'; profileId: string } | null
   >(null);
-  const [promptReconnectOpen, setPromptReconnectOpen] = useState(false);
+  const [reconnectTargetId, setReconnectTargetId] = useState<string | null>(null);
 
   // Data directory & portable mode
   const [dataDirInfo, setDataDirInfo] = useState<DataDirInfo | null>(null);
@@ -324,12 +333,20 @@ export function SettingsPage({
       applySnapshot(snapshotFromProfile(saved));
       onNotify('success', `已保存配置档案「${saved.name}」`);
 
-      const isTunnelActive =
-        overview?.tunnel_state === 'connected' ||
-        overview?.tunnel_state === 'connecting' ||
-        overview?.tunnel_state === 'reconnecting';
-      if (saved.id === activeProfileId && isTunnelActive) {
-        setPromptReconnectOpen(true);
+      const tunnelEntry = overview?.tunnels?.find((t) => t.profile_id === saved.id);
+      const targetState = tunnelEntry
+        ? tunnelEntry.tunnel_state
+        : saved.id === activeProfileId
+          ? overview?.tunnel_state
+          : undefined;
+      const isProfileRunning =
+        targetState === 'connected' ||
+        targetState === 'connecting' ||
+        targetState === 'registering' ||
+        targetState === 'reconnecting' ||
+        targetState === 'tofu_pending';
+      if (isProfileRunning) {
+        setReconnectTargetId(saved.id);
       }
     } catch (err) {
       onNotify('error', `保存配置失败: ${extractErrorMessage(err)}`);
@@ -475,6 +492,20 @@ export function SettingsPage({
           {profiles.map((p) => {
             const isActive = p.id === activeProfileId;
             const isSelected = !creatingNew && selectedProfile?.id === p.id;
+            const tunnelEntry: ProfileTunnelStatus | undefined = overview?.tunnels?.find(
+              (t) => t.profile_id === p.id,
+            );
+            const effectiveState =
+              tunnelEntry?.tunnel_state ??
+              (isActive ? overview?.tunnel_state : undefined);
+            const tMeta = tunnelStateMeta(effectiveState);
+            const pRunning =
+              effectiveState === 'connected' ||
+              effectiveState === 'connecting' ||
+              effectiveState === 'registering' ||
+              effectiveState === 'reconnecting' ||
+              effectiveState === 'tofu_pending';
+            const pBusy = Boolean(busyProfiles[p.id]);
 
             return (
               <div
@@ -488,23 +519,29 @@ export function SettingsPage({
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1.5 flex-wrap">
                       <Server className="w-3.5 h-3.5 text-[var(--primary)] shrink-0" />
                       <span className="text-xs font-semibold truncate">{p.name}</span>
+                      {isActive && (
+                        <span className="pill-primary text-[10px] px-1.5 py-0.5 rounded-full shrink-0 font-medium">
+                          当前焦点
+                        </span>
+                      )}
                     </div>
                     <div className="mono text-[11px] text-[var(--muted-foreground)] mt-0.5 truncate">
                       {p.server_addr}:{p.server_port}
                     </div>
                   </div>
-                  {isActive && (
-                    <span className="pill-success text-[10px] px-2 py-0.5 rounded-full shrink-0 font-medium">
-                      当前启用
-                    </span>
-                  )}
+                  <span
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium shrink-0 ${tMeta.pillClass}`}
+                  >
+                    <span className={`w-1.5 h-1.5 rounded-full ${tMeta.dotClass}`} />
+                    <span>{tMeta.label}</span>
+                  </span>
                 </div>
 
                 <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[var(--border)]/70 text-[11px]">
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 flex-wrap">
                     {p.has_panel_api_token && (
                       <span className="pill-primary px-1.5 py-0.5 rounded">
                         Panel {p.panel_api_read_only ? '只读' : '可写'}
@@ -516,16 +553,48 @@ export function SettingsPage({
                   </div>
 
                   <div
-                    className="flex items-center gap-1.5"
+                    className="flex items-center gap-1 shrink-0"
                     onClick={(e) => e.stopPropagation()}
                   >
+                    <button
+                      type="button"
+                      disabled={pBusy}
+                      onClick={() =>
+                        pRunning
+                          ? onStopProfileTunnel(p.id)
+                          : onStartProfileTunnel(p.id)
+                      }
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded btn-secondary cursor-pointer ${
+                        pRunning ? 'text-[var(--error)]' : 'text-[var(--success)]'
+                      }`}
+                      title={pRunning ? '停止隧道' : '启动隧道'}
+                    >
+                      {pBusy ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : pRunning ? (
+                        <Power className="w-3 h-3" />
+                      ) : (
+                        <Play className="w-3 h-3" />
+                      )}
+                      <span>{pRunning ? '停止' : '启动'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={pBusy}
+                      onClick={() => void onReconnectProfileTunnel(p.id)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded btn-secondary cursor-pointer"
+                      title="重连隧道"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${pBusy ? 'animate-spin' : ''}`} />
+                      <span>重连</span>
+                    </button>
                     {!isActive && (
                       <button
                         type="button"
                         onClick={() => void onSwitchProfile(p.id)}
                         className="px-2 py-0.5 rounded btn-secondary text-[var(--primary)] cursor-pointer"
                       >
-                        切换
+                        聚焦
                       </button>
                     )}
                     {profiles.length > 1 && !isActive && (
@@ -1163,30 +1232,44 @@ export function SettingsPage({
         onCancel={() => setPendingNav(null)}
       />
 
-      {/* Prompt reconnect after saving active profile */}
+      {/* Prompt reconnect after saving running profile */}
       <ConfirmDialog
-        open={promptReconnectOpen}
+        open={reconnectTargetId !== null}
         title="配置已保存"
-        message="配置已保存，是否立即重连使更改生效？"
+        message="该配置档案的隧道当前正在运行，是否立即重连该节点以应用新配置？"
         confirmLabel="立即重连"
         cancelLabel="稍后手动重连"
         variant="info"
         onConfirm={async () => {
-          setPromptReconnectOpen(false);
-          await onReconnectTunnel();
+          const targetId = reconnectTargetId;
+          setReconnectTargetId(null);
+          if (targetId) {
+            await onReconnectProfileTunnel(targetId);
+          }
         }}
-        onCancel={() => setPromptReconnectOpen(false)}
+        onCancel={() => setReconnectTargetId(null)}
       />
 
       {/* Delete profile ConfirmDialog */}
       <ConfirmDialog
         open={deleteTarget !== null}
         title="确认删除配置档案"
-        message={
-          deleteTarget
-            ? `确定要删除配置档案「${deleteTarget.name}」(${deleteTarget.server_addr}:${deleteTarget.server_port}) 吗？此操作不可撤销。`
-            : ''
-        }
+        message={(() => {
+          if (!deleteTarget) return '';
+          const runningEntry = overview?.tunnels?.find(
+            (t) =>
+              t.profile_id === deleteTarget.id &&
+              (t.tunnel_state === 'connected' ||
+                t.tunnel_state === 'connecting' ||
+                t.tunnel_state === 'registering' ||
+                t.tunnel_state === 'reconnecting' ||
+                t.tunnel_state === 'tofu_pending'),
+          );
+          const runningWarning = runningEntry
+            ? ' 注意：该档案的隧道当前正在运行，删除前将自动停止该隧道。'
+            : '';
+          return `确定要删除配置档案「${deleteTarget.name}」(${deleteTarget.server_addr}:${deleteTarget.server_port}) 吗？${runningWarning}此操作不可撤销。`;
+        })()}
         confirmLabel="确认删除"
         variant="danger"
         busy={deletingProfile}

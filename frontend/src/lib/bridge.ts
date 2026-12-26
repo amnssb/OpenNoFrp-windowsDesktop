@@ -119,6 +119,15 @@ export const desktopAPI = {
   StopTunnel: () => invoke<void>('StopTunnel'),
   ReconnectTunnel: () => invoke<void>('ReconnectTunnel'),
   RespondTofu: (accept: boolean) => invoke<void>('RespondTofu', accept),
+  StartProfileTunnel: (profileId: string) =>
+    invoke<void>('StartProfileTunnel', profileId),
+  StopProfileTunnel: (profileId: string) =>
+    invoke<void>('StopProfileTunnel', profileId),
+  ReconnectProfileTunnel: (profileId: string) =>
+    invoke<void>('ReconnectProfileTunnel', profileId),
+  RespondProfileTofu: (profileId: string, accept: boolean) =>
+    invoke<void>('RespondProfileTofu', profileId, accept),
+  StartAllProfiles: () => invoke<void>('StartAllProfiles'),
 
   ListProfiles: () => invoke<Profile[]>('ListProfiles'),
   SaveProfile: (req: ProfileUpdateRequest) => invoke<Profile>('SaveProfile', req),

@@ -67,6 +67,61 @@ export function TitleBar({
 
   const tunnelMeta = tunnelStateMeta(overview?.tunnel_state);
   const activeProfileId = overview?.active_profile_id || profiles[0]?.id || '';
+  const tunnels = overview?.tunnels ?? [];
+  const tunnelById = new Map(tunnels.map((t) => [t.profile_id, t]));
+  const totalProfiles = Math.max(profiles.length, tunnels.length);
+  const connectedCount =
+    overview?.connected_tunnels ??
+    tunnels.filter((t) => t.tunnel_state === 'connected').length;
+  const runningCount =
+    overview?.running_tunnels ??
+    tunnels.filter(
+      (t) =>
+        t.tunnel_state === 'connected' ||
+        t.tunnel_state === 'connecting' ||
+        t.tunnel_state === 'registering' ||
+        t.tunnel_state === 'reconnecting' ||
+        t.tunnel_state === 'tofu_pending',
+    ).length;
+  const showAggregatePill = totalProfiles > 1 || runningCount > 1;
+
+  const profileStatusSymbol = (profileId: string): string => {
+    const state = tunnelById.get(profileId)?.tunnel_state;
+    if (state === 'connected') return '● ';
+    if (
+      state === 'connecting' ||
+      state === 'registering' ||
+      state === 'reconnecting' ||
+      state === 'tofu_pending'
+    ) {
+      return '◐ ';
+    }
+    return '○ ';
+  };
+
+  let pillClass = tunnelMeta.pillClass;
+  let dotClass = tunnelMeta.dotClass;
+  let pillText = `${tunnelMeta.label}${
+    overview?.tunnel_state === 'connected' && overview.rtt_ms > 0
+      ? ` · ${overview.rtt_ms} ms`
+      : ''
+  }`;
+
+  if (showAggregatePill) {
+    if (connectedCount > 0) {
+      pillClass = 'pill-success';
+      dotClass = 'bg-[var(--success)]';
+      const rttSuffix =
+        overview?.tunnel_state === 'connected' && overview.rtt_ms > 0
+          ? ` · ${overview.rtt_ms}ms`
+          : '';
+      pillText = `${connectedCount}/${totalProfiles} 在线${rttSuffix}`;
+    } else if (runningCount > 0) {
+      pillClass = 'pill-warning';
+      dotClass = 'bg-[var(--warning)] animate-pulse';
+      pillText = `${connectedCount}/${totalProfiles} 隧道在线`;
+    }
+  }
 
   const effectiveThemePref: ThemePreference = themePreference ?? resolvedTheme;
   const themeTitle =
@@ -108,6 +163,7 @@ export function TitleBar({
             ) : (
               profiles.map((p) => (
                 <option key={p.id} value={p.id}>
+                  {profileStatusSymbol(p.id)}
                   {p.name} · {p.server_addr}:{p.server_port}
                 </option>
               ))
@@ -120,16 +176,11 @@ export function TitleBar({
         <button
           type="button"
           onClick={onClickStatusPill}
-          className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer transition-opacity hover:opacity-90 ${tunnelMeta.pillClass}`}
+          className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer transition-opacity hover:opacity-90 ${pillClass}`}
           title={overview?.state_message || tunnelMeta.heroTitle}
         >
-          <span className={`w-1.5 h-1.5 rounded-full ${tunnelMeta.dotClass}`} />
-          <span>
-            {tunnelMeta.label}
-            {overview?.tunnel_state === 'connected' && overview.rtt_ms > 0
-              ? ` · ${overview.rtt_ms} ms`
-              : ''}
-          </span>
+          <span className={`w-1.5 h-1.5 rounded-full ${dotClass}`} />
+          <span>{pillText}</span>
         </button>
 
         <button

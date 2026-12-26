@@ -9,6 +9,7 @@ import (
 	"net"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,7 +50,39 @@ type EngineOptions struct {
 	RestartFn   func() error
 }
 
-// Engine owns the live OpenNoFrp control tunnel, rule reconciler, source-IP
+type tunnelInstance struct {
+	profileID      string
+	profileName    string
+	cancel         context.CancelFunc
+	done           chan struct{}
+	client         *controlconn.Client
+	reconciler     *rulesync.Reconciler
+	configPath     string
+	stateDir       string
+	serverAddress  string
+	strictSourceIP bool
+	tunnelState    TunnelState
+	stateMessage   string
+	serverVersion  string
+	clientID       string
+	fingerprint    string
+	capabilities   []string
+	rttMs          int64
+	connectedAt    int64
+
+	tofuMu      sync.Mutex
+	tofuPending *TofuChallenge
+	tofuRespCh  chan bool
+
+	totalIn      atomic.Uint64
+	totalOut     atomic.Uint64
+	lastTotalIn  uint64
+	lastTotalOut uint64
+	rateInBps    uint64
+	rateOutBps   uint64
+}
+
+// Engine owns the live OpenNoFrp control tunnels, rule reconcilers, source-IP
 // diagnostics, Temporary VPN client, 60s traffic history, log ring, and event hub.
 // It runs both inside the privileged background daemon and in-process for portable mode.
 type Engine struct {
@@ -66,24 +99,11 @@ type Engine struct {
 	logger    *slog.Logger
 	logUnsub  func()
 
-	lifecycleMu    sync.Mutex
-	mu             sync.RWMutex
-	tunnelCancel   context.CancelFunc
-	tunnelDone     chan struct{}
-	client         *controlconn.Client
-	reconciler     *rulesync.Reconciler
-	configPath     string
-	stateDir       string
-	serverAddress  string
-	strictSourceIP bool
-	tunnelState    TunnelState
-	stateMessage   string
-	serverVersion  string
-	clientID       string
-	fingerprint    string
-	capabilities   []string
-	rttMs          int64
-	connectedAt    int64
+	lifecycleMu      sync.Mutex
+	mu               sync.RWMutex
+	tunnels          map[string]*tunnelInstance
+	primaryProfileID string
+	sharedSource     *rulesync.SharedSource
 
 	tofuMu      sync.Mutex
 	tofuPending *TofuChallenge
@@ -190,8 +210,8 @@ func NewEngine(opts EngineOptions) *Engine {
 		logLevel:       levelVar,
 		logCloser:      closer,
 		logger:         logger,
-		tunnelState:    TunnelStateStopped,
-		capabilities:   append([]string(nil), controlconn.ClientCapabilities...),
+		tunnels:        make(map[string]*tunnelInstance),
+		sharedSource:   rulesync.NewSharedSource(),
 		trafficHistory: make([]TrafficSample, 0, trafficHistoryCap),
 		subs:           make(map[uint64]chan EventEnvelope),
 		stopCh:         make(chan struct{}),
@@ -210,18 +230,41 @@ func (e *Engine) Logger() *slog.Logger {
 	return e.logger
 }
 
-// CurrentPaths returns the active config path and state directory configured on the engine.
+func (e *Engine) focusedTunnelLocked() *tunnelInstance {
+	if e.primaryProfileID != "" {
+		if inst, ok := e.tunnels[e.primaryProfileID]; ok {
+			return inst
+		}
+	}
+	if len(e.tunnels) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(e.tunnels))
+	for k := range e.tunnels {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return e.tunnels[keys[0]]
+}
+
+// CurrentPaths returns the active config path and state directory configured on the focused tunnel.
 func (e *Engine) CurrentPaths() (configPath, stateDir string) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return e.configPath, e.stateDir
+	if inst := e.focusedTunnelLocked(); inst != nil {
+		return inst.configPath, inst.stateDir
+	}
+	return "", ""
 }
 
 // CurrentTarget returns the active server host, port, and fingerprint if known.
 func (e *Engine) CurrentTarget() (host string, port int, fingerprint string) {
 	e.mu.RLock()
-	addr := e.serverAddress
-	fp := e.fingerprint
+	var addr, fp string
+	if inst := e.focusedTunnelLocked(); inst != nil {
+		addr = inst.serverAddress
+		fp = inst.fingerprint
+	}
 	e.mu.RUnlock()
 
 	if addr != "" {
@@ -313,13 +356,36 @@ func (e *Engine) trafficTickerLoop() {
 			return
 		case now := <-ticker.C:
 			e.mu.RLock()
-			state := e.tunnelState
+			instances := make([]*tunnelInstance, 0, len(e.tunnels))
+			active := false
+			for _, inst := range e.tunnels {
+				instances = append(instances, inst)
+				if inst.tunnelState != TunnelStateStopped {
+					active = true
+				}
+			}
 			e.mu.RUnlock()
 
 			totalIn := e.totalIn.Load()
 			totalOut := e.totalOut.Load()
 
 			e.trafficMu.Lock()
+			for _, inst := range instances {
+				instIn := inst.totalIn.Load()
+				instOut := inst.totalOut.Load()
+				var instRateIn, instRateOut uint64
+				if instIn >= inst.lastTotalIn {
+					instRateIn = instIn - inst.lastTotalIn
+				}
+				if instOut >= inst.lastTotalOut {
+					instRateOut = instOut - inst.lastTotalOut
+				}
+				inst.lastTotalIn = instIn
+				inst.lastTotalOut = instOut
+				inst.rateInBps = instRateIn
+				inst.rateOutBps = instRateOut
+			}
+
 			var rateIn, rateOut uint64
 			if totalIn >= e.lastTotalIn {
 				rateIn = totalIn - e.lastTotalIn
@@ -332,7 +398,6 @@ func (e *Engine) trafficTickerLoop() {
 			e.rateInBps = rateIn
 			e.rateOutBps = rateOut
 
-			active := state != TunnelStateStopped
 			var sample TrafficSample
 			if active || rateIn > 0 || rateOut > 0 {
 				sample = TrafficSample{
@@ -358,17 +423,28 @@ func (e *Engine) trafficTickerLoop() {
 	}
 }
 
-// StartTunnel loads configPath and starts the OpenNoFrp control tunnel and reconciler.
+// StartTunnel loads configPath and starts the default OpenNoFrp control tunnel and reconciler.
 func (e *Engine) StartTunnel(configPath, stateDir string) error {
-	e.lifecycleMu.Lock()
-	defer e.lifecycleMu.Unlock()
-	return e.startTunnelLocked(configPath, stateDir)
+	return e.StartProfileTunnel("default", "", configPath, stateDir)
 }
 
-func (e *Engine) startTunnelLocked(configPath, stateDir string) error {
+// StartProfileTunnel loads configPath and starts a control tunnel for the given profileID
+// without interrupting other running profiles.
+func (e *Engine) StartProfileTunnel(profileID, profileName, configPath, stateDir string) error {
+	e.lifecycleMu.Lock()
+	defer e.lifecycleMu.Unlock()
+	return e.startProfileTunnelLocked(profileID, profileName, configPath, stateDir)
+}
+
+func (e *Engine) startProfileTunnelLocked(profileID, profileName, configPath, stateDir string) error {
 	if e.closed.Load() {
 		return errors.New("引擎已关闭")
 	}
+	profileID = strings.TrimSpace(profileID)
+	if profileID == "" {
+		profileID = "default"
+	}
+	profileName = strings.TrimSpace(profileName)
 	configPath = strings.TrimSpace(configPath)
 	if configPath == "" {
 		return errors.New("配置文件路径不能为空")
@@ -387,49 +463,29 @@ func (e *Engine) startTunnelLocked(configPath, stateDir string) error {
 		return fmt.Errorf("初始化状态目录失败: %w", err)
 	}
 
-	e.mu.RLock()
-	prevConfigPath := e.configPath
-	e.mu.RUnlock()
-
-	// Stop any previous tunnel cleanly before creating the new reconciler/client.
-	if err := e.stopTunnelLocked(); err != nil {
+	// Stop existing tunnel for this profileID only.
+	if err := e.stopProfileTunnelLocked(profileID, false, false); err != nil {
 		return err
-	}
-
-	if prevConfigPath != "" && !strings.EqualFold(filepath.Clean(prevConfigPath), filepath.Clean(configPath)) {
-		e.totalIn.Store(0)
-		e.totalOut.Store(0)
-		e.trafficMu.Lock()
-		e.lastTotalIn = 0
-		e.lastTotalOut = 0
-		e.rateInBps = 0
-		e.rateOutBps = 0
-		e.trafficHistory = e.trafficHistory[:0]
-		e.trafficMu.Unlock()
 	}
 
 	if e.logLevel != nil {
 		e.logLevel.Set(logutil.ParseLevel(cfg.Log.Level))
 	}
 
-	reconciler := rulesync.New(e.logger, stateDir)
+	e.mu.Lock()
+	if e.sharedSource == nil {
+		e.sharedSource = rulesync.NewSharedSource()
+	}
+	shared := e.sharedSource
+	e.mu.Unlock()
+
+	profLogger := e.logger.With("profile", profileID)
+	reconciler := rulesync.NewWithSource(profLogger, stateDir, shared)
 	reconciler.StrictSourceIP = cfg.Server.StrictSourceIP
-	reconciler.OnTraffic = func(_ uint32, inBytes, outBytes uint64) {
-		if inBytes > 0 {
-			e.totalIn.Add(inBytes)
-		}
-		if outBytes > 0 {
-			e.totalOut.Add(outBytes)
-		}
-	}
-	reconciler.OnRulesChanged = func(_ []protocol.Rule) {
-		e.Broadcast("rules", e.GetRules(nil))
-		e.emitStatusSnapshot()
-	}
 
 	serverAddr := net.JoinHostPort(cfg.Server.Addr, strconv.Itoa(cfg.Server.Port))
 	var existingClientID string
-	var existingFP = cfg.Server.Fingerprint
+	existingFP := cfg.Server.Fingerprint
 	if creds, credErr := config.LoadCredentials(config.CredentialsPath(configPath)); credErr == nil && creds != nil {
 		existingClientID = creds.ClientID
 		if existingFP == "" {
@@ -445,9 +501,41 @@ func (e *Engine) startTunnelLocked(configPath, stateDir string) error {
 	runCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 
+	inst := &tunnelInstance{
+		profileID:      profileID,
+		profileName:    profileName,
+		cancel:         cancel,
+		done:           done,
+		reconciler:     reconciler,
+		configPath:     configPath,
+		stateDir:       stateDir,
+		serverAddress:  serverAddr,
+		strictSourceIP: cfg.Server.StrictSourceIP,
+		tunnelState:    TunnelStateConnecting,
+		stateMessage:   serverAddr,
+		clientID:       existingClientID,
+		fingerprint:    existingFP,
+		capabilities:   append([]string(nil), controlconn.ClientCapabilities...),
+	}
+
+	reconciler.OnTraffic = func(_ uint32, inBytes, outBytes uint64) {
+		if inBytes > 0 {
+			inst.totalIn.Add(inBytes)
+			e.totalIn.Add(inBytes)
+		}
+		if outBytes > 0 {
+			inst.totalOut.Add(outBytes)
+			e.totalOut.Add(outBytes)
+		}
+	}
+	reconciler.OnRulesChanged = func(_ []protocol.Rule) {
+		e.Broadcast("rules", e.GetRules(nil))
+		e.emitStatusSnapshot()
+	}
+
 	client := &controlconn.Client{
 		Cfg:        cfg,
-		Logger:     e.logger,
+		Logger:     profLogger,
 		ConfigPath: configPath,
 		Handler:    reconciler.ServeStream,
 		VPNHandler: tempvpn.ServeLoopback,
@@ -458,10 +546,10 @@ func (e *Engine) startTunnelLocked(configPath, stateDir string) error {
 		},
 		OnCredentials: func(c config.Credentials) {
 			e.mu.Lock()
-			if e.tunnelDone == done {
-				e.clientID = c.ClientID
+			if e.tunnels[profileID] == inst && inst.done == done {
+				inst.clientID = c.ClientID
 				if c.Fingerprint != "" {
-					e.fingerprint = c.Fingerprint
+					inst.fingerprint = c.Fingerprint
 				}
 			}
 			e.mu.Unlock()
@@ -470,74 +558,65 @@ func (e *Engine) startTunnelLocked(configPath, stateDir string) error {
 		OnStateChange: func(state, detail string) {
 			mapped := mapTunnelState(state)
 			e.mu.Lock()
-			if e.tunnelDone != done {
+			if e.tunnels[profileID] != inst || inst.done != done {
 				e.mu.Unlock()
 				return
 			}
-			e.tunnelState = mapped
-			e.stateMessage = detail
+			inst.tunnelState = mapped
+			inst.stateMessage = detail
 			switch mapped {
 			case TunnelStateConnected:
-				if e.connectedAt == 0 {
-					e.connectedAt = time.Now().Unix()
+				if inst.connectedAt == 0 {
+					inst.connectedAt = time.Now().Unix()
 				}
 			case TunnelStateStopped, TunnelStateReconnecting, TunnelStateAuthFailed, TunnelStateError:
-				e.connectedAt = 0
-				e.rttMs = 0
+				inst.connectedAt = 0
+				inst.rttMs = 0
 			}
 			e.mu.Unlock()
 			e.emitStatusSnapshot()
 		},
 		OnHeartbeatRTT: func(rtt time.Duration) {
 			e.mu.Lock()
-			if e.tunnelDone == done {
+			if e.tunnels[profileID] == inst && inst.done == done {
 				ms := rtt.Milliseconds()
 				if ms == 0 && rtt > 0 {
 					ms = 1
 				}
-				e.rttMs = ms
+				inst.rttMs = ms
 			}
 			e.mu.Unlock()
 			e.emitStatusSnapshot()
 		},
 		OnServerInfo: func(serverVersion, clientID, fingerprint string, caps []string) {
 			e.mu.Lock()
-			if e.tunnelDone == done {
-				e.serverVersion = serverVersion
-				e.clientID = clientID
+			if e.tunnels[profileID] == inst && inst.done == done {
+				inst.serverVersion = serverVersion
+				inst.clientID = clientID
 				if fingerprint != "" {
-					e.fingerprint = fingerprint
+					inst.fingerprint = fingerprint
 				}
-				e.capabilities = append([]string(nil), caps...)
+				inst.capabilities = append([]string(nil), caps...)
 			}
 			e.mu.Unlock()
 			e.emitStatusSnapshot()
 		},
 		OnTofuConfirm: func(ctx context.Context, addr, fingerprint string) (bool, error) {
-			return e.handleTofuConfirmForRun(ctx, done, addr, fingerprint)
+			return e.handleTofuConfirmForInstance(ctx, inst, done, addr, fingerprint)
 		},
 	}
 
+	inst.client = client
+	inst.capabilities = client.ActiveCapabilities()
+
 	e.mu.Lock()
-	e.tunnelCancel = cancel
-	e.tunnelDone = done
-	e.client = client
-	e.reconciler = reconciler
-	e.configPath = configPath
-	e.stateDir = stateDir
-	e.serverAddress = serverAddr
-	e.strictSourceIP = cfg.Server.StrictSourceIP
-	e.tunnelState = TunnelStateConnecting
-	e.stateMessage = serverAddr
-	e.serverVersion = ""
-	e.clientID = existingClientID
-	e.fingerprint = existingFP
-	e.capabilities = client.ActiveCapabilities()
-	e.rttMs = 0
-	e.connectedAt = 0
+	e.tunnels[profileID] = inst
+	if e.primaryProfileID == "" || e.primaryProfileID == profileID {
+		e.primaryProfileID = profileID
+	}
 	e.mu.Unlock()
 
-	e.logger.Info("starting control tunnel", "server", serverAddr, "config", configPath, "state_dir", stateDir)
+	profLogger.Info("starting control tunnel", "server", serverAddr, "config", configPath, "state_dir", stateDir)
 	e.emitStatusSnapshot()
 
 	go func() {
@@ -551,109 +630,249 @@ func (e *Engine) startTunnelLocked(configPath, stateDir string) error {
 	return nil
 }
 
-// StopTunnel stops the running control tunnel and releases Wintun/firewall resources.
+// StopTunnel stops all running control tunnels and releases Wintun/firewall resources.
 func (e *Engine) StopTunnel() error {
-	e.lifecycleMu.Lock()
-	defer e.lifecycleMu.Unlock()
-	return e.stopTunnelLocked()
+	return e.StopAllTunnels()
 }
 
-func (e *Engine) stopTunnelLocked() error {
+// StopAllTunnels stops every running profile tunnel and resets the shared source-IP dialer.
+func (e *Engine) StopAllTunnels() error {
+	e.lifecycleMu.Lock()
+	defer e.lifecycleMu.Unlock()
+	return e.stopAllTunnelsLocked()
+}
+
+func (e *Engine) stopAllTunnelsLocked() error {
 	e.mu.RLock()
-	cancel := e.tunnelCancel
-	done := e.tunnelDone
-	rec := e.reconciler
-	state := e.tunnelState
+	ids := make([]string, 0, len(e.tunnels))
+	for id := range e.tunnels {
+		ids = append(ids, id)
+	}
 	e.mu.RUnlock()
+	sort.Strings(ids)
 
-	if cancel == nil && done == nil && state == TunnelStateStopped {
-		return nil
-	}
-
-	// Unblock any pending TOFU dialog cleanly.
-	e.cancelPendingTofu()
-
-	if cancel != nil {
-		cancel()
-	}
-	if done != nil {
-		select {
-		case <-done:
-		case <-time.After(8 * time.Second):
-			if rec != nil {
-				_ = rec.Close()
-			}
-			return errors.New("停止隧道超时（8s），底层连接尚未完全退出")
+	var firstErr error
+	for _, id := range ids {
+		if err := e.stopProfileTunnelLocked(id, false, false); err != nil && firstErr == nil {
+			firstErr = err
 		}
-	} else if rec != nil {
-		_ = rec.Close()
 	}
 
 	e.mu.Lock()
-	e.tunnelCancel = nil
-	e.tunnelDone = nil
-	e.client = nil
-	if e.reconciler == rec {
-		e.reconciler = nil
+	var sharedToClose *rulesync.SharedSource
+	if len(e.tunnels) == 0 && e.sharedSource != nil {
+		sharedToClose = e.sharedSource
+		e.sharedSource = rulesync.NewSharedSource()
 	}
-	e.tunnelState = TunnelStateStopped
-	e.stateMessage = ""
-	e.connectedAt = 0
-	e.rttMs = 0
 	e.mu.Unlock()
 
-	e.emitStatusSnapshot()
-	e.Broadcast("rules", []RuleView{})
+	if sharedToClose != nil {
+		_ = sharedToClose.Close()
+	}
+
+	if len(ids) > 0 {
+		e.emitStatusSnapshot()
+		e.Broadcast("rules", []RuleView{})
+	}
+	return firstErr
+}
+
+// StopProfileTunnel stops a single profile's control tunnel without interrupting other profiles.
+func (e *Engine) StopProfileTunnel(profileID string) error {
+	e.lifecycleMu.Lock()
+	defer e.lifecycleMu.Unlock()
+	return e.stopProfileTunnelLocked(profileID, true, true)
+}
+
+func (e *Engine) stopProfileTunnelLocked(profileID string, resetSharedIfEmpty, emitEvents bool) error {
+	profileID = strings.TrimSpace(profileID)
+	if profileID == "" {
+		profileID = "default"
+	}
+
+	e.mu.RLock()
+	inst := e.tunnels[profileID]
+	e.mu.RUnlock()
+
+	if inst == nil {
+		return nil
+	}
+
+	e.cancelInstancePendingTofu(inst)
+
+	if inst.cancel != nil {
+		inst.cancel()
+	}
+	if inst.done != nil {
+		select {
+		case <-inst.done:
+		case <-time.After(8 * time.Second):
+			if inst.reconciler != nil {
+				_ = inst.reconciler.Close()
+			}
+			return errors.New("停止隧道超时（8s），底层连接尚未完全退出")
+		}
+	} else if inst.reconciler != nil {
+		_ = inst.reconciler.Close()
+	}
+
+	var sharedToClose *rulesync.SharedSource
+	e.mu.Lock()
+	if cur, ok := e.tunnels[profileID]; ok && cur == inst {
+		delete(e.tunnels, profileID)
+	}
+	if e.primaryProfileID == profileID {
+		e.primaryProfileID = ""
+		if len(e.tunnels) > 0 {
+			keys := make([]string, 0, len(e.tunnels))
+			for k := range e.tunnels {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			e.primaryProfileID = keys[0]
+		}
+	}
+	if resetSharedIfEmpty && len(e.tunnels) == 0 && e.sharedSource != nil {
+		sharedToClose = e.sharedSource
+		e.sharedSource = rulesync.NewSharedSource()
+	}
+	e.mu.Unlock()
+
+	if sharedToClose != nil {
+		_ = sharedToClose.Close()
+	}
+
+	if emitEvents {
+		e.emitStatusSnapshot()
+		e.Broadcast("rules", e.GetRules(nil))
+	}
 	return nil
 }
 
-// ReconnectTunnel restarts the control tunnel using its current config and state directory.
+// ReconnectTunnel restarts the primary control tunnel using its current config and state directory.
 func (e *Engine) ReconnectTunnel() error {
+	e.mu.RLock()
+	targetID := e.primaryProfileID
+	if targetID == "" {
+		targetID = "default"
+	}
+	if _, ok := e.tunnels[targetID]; !ok && len(e.tunnels) > 0 {
+		keys := make([]string, 0, len(e.tunnels))
+		for k := range e.tunnels {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		targetID = keys[0]
+	}
+	e.mu.RUnlock()
+	return e.ReconnectProfileTunnel(targetID)
+}
+
+// ReconnectProfileTunnel restarts only the specified profile's control tunnel.
+func (e *Engine) ReconnectProfileTunnel(profileID string) error {
 	e.lifecycleMu.Lock()
 	defer e.lifecycleMu.Unlock()
-	cfgPath, stateDir := e.CurrentPaths()
+
+	profileID = strings.TrimSpace(profileID)
+	if profileID == "" {
+		profileID = "default"
+	}
+
+	e.mu.RLock()
+	inst := e.tunnels[profileID]
+	var cfgPath, stateDir, profName string
+	if inst != nil {
+		cfgPath = inst.configPath
+		stateDir = inst.stateDir
+		profName = inst.profileName
+	}
+	e.mu.RUnlock()
+
 	if cfgPath == "" {
 		return errors.New("当前尚未配置要重连的节点配置文件")
 	}
-	return e.startTunnelLocked(cfgPath, stateDir)
+	return e.startProfileTunnelLocked(profileID, profName, cfgPath, stateDir)
+}
+
+// SetPrimaryProfile updates the focused profile ID for single-node overview fields without interrupting any tunnel.
+func (e *Engine) SetPrimaryProfile(profileID string) {
+	profileID = strings.TrimSpace(profileID)
+	e.mu.Lock()
+	e.primaryProfileID = profileID
+	e.mu.Unlock()
+	e.emitStatusSnapshot()
+}
+
+// RunningProfiles returns the sorted list of profile IDs currently active in the engine.
+func (e *Engine) RunningProfiles() []string {
+	e.mu.RLock()
+	out := make([]string, 0, len(e.tunnels))
+	for id := range e.tunnels {
+		out = append(out, id)
+	}
+	e.mu.RUnlock()
+	sort.Strings(out)
+	return out
 }
 
 func (e *Engine) handleTofuConfirm(ctx context.Context, addr, fingerprint string) (bool, error) {
-	return e.handleTofuConfirmForRun(ctx, nil, addr, fingerprint)
+	return e.handleTofuConfirmForInstance(ctx, nil, nil, addr, fingerprint)
 }
 
-func (e *Engine) handleTofuConfirmForRun(ctx context.Context, done chan struct{}, addr, fingerprint string) (bool, error) {
+func (e *Engine) handleTofuConfirmForInstance(ctx context.Context, inst *tunnelInstance, done chan struct{}, addr, fingerprint string) (bool, error) {
 	ch := make(chan bool, 1)
 	challenge := &TofuChallenge{
 		Address:     addr,
 		Fingerprint: fingerprint,
 		Pending:     true,
 	}
-
-	e.tofuMu.Lock()
-	e.tofuPending = challenge
-	e.tofuRespCh = ch
-	e.tofuMu.Unlock()
-
-	e.mu.Lock()
-	if done == nil || e.tunnelDone == done {
-		e.tunnelState = TunnelStateTofuPending
-		e.stateMessage = fingerprint
+	if inst != nil {
+		challenge.ProfileID = inst.profileID
+		challenge.ProfileName = inst.profileName
 	}
-	e.mu.Unlock()
 
-	e.logger.Warn("awaiting interactive TOFU server certificate confirmation", "addr", addr, "fingerprint", fingerprint)
+	if inst != nil {
+		inst.tofuMu.Lock()
+		inst.tofuPending = challenge
+		inst.tofuRespCh = ch
+		inst.tofuMu.Unlock()
+
+		e.mu.Lock()
+		if e.tunnels[inst.profileID] == inst && (done == nil || inst.done == done) {
+			inst.tunnelState = TunnelStateTofuPending
+			inst.stateMessage = fingerprint
+		}
+		e.mu.Unlock()
+	} else {
+		e.tofuMu.Lock()
+		e.tofuPending = challenge
+		e.tofuRespCh = ch
+		e.tofuMu.Unlock()
+	}
+
+	e.logger.Warn("awaiting interactive TOFU server certificate confirmation", "profile", challenge.ProfileID, "addr", addr, "fingerprint", fingerprint)
 	e.Broadcast("tofu", *challenge)
 	e.emitStatusSnapshot()
 
 	defer func() {
-		e.tofuMu.Lock()
-		if e.tofuRespCh == ch {
-			e.tofuPending = nil
-			e.tofuRespCh = nil
+		if inst != nil {
+			inst.tofuMu.Lock()
+			if inst.tofuRespCh == ch {
+				inst.tofuPending = nil
+				inst.tofuRespCh = nil
+			}
+			inst.tofuMu.Unlock()
+		} else {
+			e.tofuMu.Lock()
+			if e.tofuRespCh == ch {
+				e.tofuPending = nil
+				e.tofuRespCh = nil
+			}
+			e.tofuMu.Unlock()
 		}
-		e.tofuMu.Unlock()
 		e.Broadcast("tofu", TofuChallenge{
+			ProfileID:   challenge.ProfileID,
+			ProfileName: challenge.ProfileName,
 			Address:     addr,
 			Fingerprint: fingerprint,
 			Pending:     false,
@@ -675,10 +894,71 @@ func (e *Engine) handleTofuConfirmForRun(ctx context.Context, done chan struct{}
 
 // RespondTofu resolves an active interactive TOFU certificate confirmation prompt.
 func (e *Engine) RespondTofu(accept bool) error {
-	e.tofuMu.Lock()
-	ch := e.tofuRespCh
-	pending := e.tofuPending
-	e.tofuMu.Unlock()
+	return e.RespondProfileTofu("", accept)
+}
+
+// RespondProfileTofu resolves an active interactive TOFU prompt for the given profileID
+// (or the first pending profile if profileID is empty).
+func (e *Engine) RespondProfileTofu(profileID string, accept bool) error {
+	profileID = strings.TrimSpace(profileID)
+
+	var (
+		ch      chan bool
+		pending *TofuChallenge
+	)
+
+	if profileID != "" {
+		e.mu.RLock()
+		inst := e.tunnels[profileID]
+		e.mu.RUnlock()
+		if inst != nil {
+			inst.tofuMu.Lock()
+			ch = inst.tofuRespCh
+			pending = inst.tofuPending
+			inst.tofuMu.Unlock()
+		}
+	} else {
+		e.mu.RLock()
+		keys := make([]string, 0, len(e.tunnels))
+		for k := range e.tunnels {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		if e.primaryProfileID != "" {
+			if _, ok := e.tunnels[e.primaryProfileID]; ok {
+				ordered := make([]string, 0, len(keys))
+				ordered = append(ordered, e.primaryProfileID)
+				for _, k := range keys {
+					if k != e.primaryProfileID {
+						ordered = append(ordered, k)
+					}
+				}
+				keys = ordered
+			}
+		}
+		instances := make([]*tunnelInstance, 0, len(keys))
+		for _, k := range keys {
+			instances = append(instances, e.tunnels[k])
+		}
+		e.mu.RUnlock()
+
+		for _, inst := range instances {
+			inst.tofuMu.Lock()
+			if inst.tofuRespCh != nil && inst.tofuPending != nil && inst.tofuPending.Pending {
+				ch = inst.tofuRespCh
+				pending = inst.tofuPending
+				inst.tofuMu.Unlock()
+				break
+			}
+			inst.tofuMu.Unlock()
+		}
+		if ch == nil {
+			e.tofuMu.Lock()
+			ch = e.tofuRespCh
+			pending = e.tofuPending
+			e.tofuMu.Unlock()
+		}
+	}
 
 	if ch == nil || pending == nil || !pending.Pending {
 		return errors.New("当前没有待确认的服务端证书指纹")
@@ -692,13 +972,16 @@ func (e *Engine) RespondTofu(accept bool) error {
 	}
 }
 
-func (e *Engine) cancelPendingTofu() {
-	e.tofuMu.Lock()
-	ch := e.tofuRespCh
-	pending := e.tofuPending
-	e.tofuPending = nil
-	e.tofuRespCh = nil
-	e.tofuMu.Unlock()
+func (e *Engine) cancelInstancePendingTofu(inst *tunnelInstance) {
+	if inst == nil {
+		return
+	}
+	inst.tofuMu.Lock()
+	ch := inst.tofuRespCh
+	pending := inst.tofuPending
+	inst.tofuPending = nil
+	inst.tofuRespCh = nil
+	inst.tofuMu.Unlock()
 
 	if ch != nil {
 		select {
@@ -708,6 +991,8 @@ func (e *Engine) cancelPendingTofu() {
 	}
 	if pending != nil {
 		e.Broadcast("tofu", TofuChallenge{
+			ProfileID:   pending.ProfileID,
+			ProfileName: pending.ProfileName,
 			Address:     pending.Address,
 			Fingerprint: pending.Fingerprint,
 			Pending:     false,
@@ -975,83 +1260,115 @@ func (e *Engine) RefreshRuleDiagnostics(panelStats map[uint32]PanelRuleStat) []R
 }
 
 func (e *Engine) getRulesInternal(panelStats map[uint32]PanelRuleStat, forceRefresh bool) []RuleView {
+	type ruleInstanceSnapshot struct {
+		profileID     string
+		profileName   string
+		serverAddress string
+		clientID      string
+		strict        bool
+		reconciler    *rulesync.Reconciler
+	}
+
 	e.mu.RLock()
-	rec := e.reconciler
-	strict := e.strictSourceIP
-	clientID := e.clientID
+	keys := make([]string, 0, len(e.tunnels))
+	for k := range e.tunnels {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	snaps := make([]ruleInstanceSnapshot, 0, len(keys))
+	for _, k := range keys {
+		inst := e.tunnels[k]
+		if inst == nil || inst.reconciler == nil {
+			continue
+		}
+		snaps = append(snaps, ruleInstanceSnapshot{
+			profileID:     inst.profileID,
+			profileName:   inst.profileName,
+			serverAddress: inst.serverAddress,
+			clientID:      inst.clientID,
+			strict:        inst.strictSourceIP,
+			reconciler:    inst.reconciler,
+		})
+	}
 	e.mu.RUnlock()
 
-	if rec == nil {
+	if len(snaps) == 0 {
 		return []RuleView{}
 	}
 
-	rules := rec.ListRules()
-	if len(rules) == 0 {
-		return []RuleView{}
-	}
-	metrics := rec.SnapshotMetrics()
 	sockets := e.getListeningSockets(forceRefresh)
+	out := make([]RuleView, 0)
 
-	out := make([]RuleView, 0, len(rules))
-	for _, r := range rules {
-		id32 := uint32(r.ID)
-		m := metrics[id32]
-
-		diag := platform.EvaluateRuleSourceIP(platform.RuleProbeInput{
-			ID:               r.ID,
-			Name:             r.Name,
-			Protocol:         string(r.Protocol),
-			LocalIP:          r.LocalIP,
-			LocalPort:        r.LocalPort,
-			RemotePort:       r.RemotePort,
-			RemotePortEnd:    r.RemotePortEnd,
-			PreserveSourceIP: r.PreserveSourceIP,
-			ProxyProtocol:    r.ProxyProtocol,
-		}, sockets, e.elevated, strict, runtime.GOOS)
-
-		view := RuleView{
-			ID:               r.ID,
-			ClientID:         clientID,
-			Name:             r.Name,
-			Protocol:         string(r.Protocol),
-			LocalIP:          r.LocalIP,
-			LocalPort:        r.LocalPort,
-			RemotePort:       r.RemotePort,
-			RemotePortEnd:    r.RemotePortEnd,
-			PreserveSourceIP: r.PreserveSourceIP,
-			ProxyProtocol:    r.ProxyProtocol,
-			Enabled:          true,
-			ActiveConns:      m.ActiveConns,
-			TotalConns:       m.TotalConns,
-			BytesIn:          m.BytesIn,
-			BytesOut:         m.BytesOut,
-			SpoofHits:        m.SpoofHits,
-			FallbackHits:     m.FallbackHits,
-			LastError:        m.LastError,
-			Diagnostic:       diag,
+	for _, snap := range snaps {
+		rules := snap.reconciler.ListRules()
+		if len(rules) == 0 {
+			continue
 		}
+		metrics := snap.reconciler.SnapshotMetrics()
 
-		if ps, ok := panelStats[id32]; ok {
-			view.RejectedTotal = ps.Rejected
-			view.BackendErrors = ps.BackendErrors
-			if view.LastError == "" && ps.LastError != "" {
-				view.LastError = ps.LastError
+		for _, r := range rules {
+			id32 := uint32(r.ID)
+			m := metrics[id32]
+
+			diag := platform.EvaluateRuleSourceIP(platform.RuleProbeInput{
+				ID:               r.ID,
+				Name:             r.Name,
+				Protocol:         string(r.Protocol),
+				LocalIP:          r.LocalIP,
+				LocalPort:        r.LocalPort,
+				RemotePort:       r.RemotePort,
+				RemotePortEnd:    r.RemotePortEnd,
+				PreserveSourceIP: r.PreserveSourceIP,
+				ProxyProtocol:    r.ProxyProtocol,
+			}, sockets, e.elevated, snap.strict, runtime.GOOS)
+
+			view := RuleView{
+				ID:               r.ID,
+				ProfileID:        snap.profileID,
+				ProfileName:      snap.profileName,
+				ServerAddress:    snap.serverAddress,
+				ClientID:         snap.clientID,
+				Name:             r.Name,
+				Protocol:         string(r.Protocol),
+				LocalIP:          r.LocalIP,
+				LocalPort:        r.LocalPort,
+				RemotePort:       r.RemotePort,
+				RemotePortEnd:    r.RemotePortEnd,
+				PreserveSourceIP: r.PreserveSourceIP,
+				ProxyProtocol:    r.ProxyProtocol,
+				Enabled:          true,
+				ActiveConns:      m.ActiveConns,
+				TotalConns:       m.TotalConns,
+				BytesIn:          m.BytesIn,
+				BytesOut:         m.BytesOut,
+				SpoofHits:        m.SpoofHits,
+				FallbackHits:     m.FallbackHits,
+				LastError:        m.LastError,
+				Diagnostic:       diag,
 			}
-			if ps.ActiveConns > view.ActiveConns {
-				view.ActiveConns = ps.ActiveConns
+
+			if ps, ok := panelStats[id32]; ok {
+				view.RejectedTotal = ps.Rejected
+				view.BackendErrors = ps.BackendErrors
+				if view.LastError == "" && ps.LastError != "" {
+					view.LastError = ps.LastError
+				}
+				if ps.ActiveConns > view.ActiveConns {
+					view.ActiveConns = ps.ActiveConns
+				}
+				if ps.TotalConns > view.TotalConns {
+					view.TotalConns = ps.TotalConns
+				}
+				if ps.BytesIn > view.BytesIn {
+					view.BytesIn = ps.BytesIn
+				}
+				if ps.BytesOut > view.BytesOut {
+					view.BytesOut = ps.BytesOut
+				}
 			}
-			if ps.TotalConns > view.TotalConns {
-				view.TotalConns = ps.TotalConns
-			}
-			if ps.BytesIn > view.BytesIn {
-				view.BytesIn = ps.BytesIn
-			}
-			if ps.BytesOut > view.BytesOut {
-				view.BytesOut = ps.BytesOut
-			}
+
+			out = append(out, view)
 		}
-
-		out = append(out, view)
 	}
 	return out
 }
@@ -1060,19 +1377,288 @@ func (e *Engine) getRulesInternal(panelStats map[uint32]PanelRuleStat, forceRefr
 
 // OverviewStatus aggregates live tunnel, rule health, Wintun, traffic, and service status.
 func (e *Engine) OverviewStatus(svc platform.ServiceStatus, activeProfile Profile, runtimeMode RuntimeMode, daemonConnected bool) OverviewStatus {
+	type tunnelSnap struct {
+		profileID     string
+		profileName   string
+		configPath    string
+		stateDir      string
+		state         TunnelState
+		stateMsg      string
+		serverAddr    string
+		serverVer     string
+		clientID      string
+		fp            string
+		caps          []string
+		rttMs         int64
+		connectedAt   int64
+		strict        bool
+		totalIn       uint64
+		totalOut      uint64
+		rateIn        uint64
+		rateOut       uint64
+		tofu          *TofuChallenge
+	}
+
 	e.mu.RLock()
-	state := e.tunnelState
-	stateMsg := e.stateMessage
-	serverAddr := e.serverAddress
-	serverVer := e.serverVersion
-	clientID := e.clientID
-	fp := e.fingerprint
-	caps := append([]string(nil), e.capabilities...)
-	rttMs := e.rttMs
-	connectedAt := e.connectedAt
-	strict := e.strictSourceIP
-	rec := e.reconciler
+	keys := make([]string, 0, len(e.tunnels))
+	for k := range e.tunnels {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	primaryID := e.primaryProfileID
+	shared := e.sharedSource
+	snaps := make([]tunnelSnap, 0, len(keys))
+	instMap := make(map[string]*tunnelInstance, len(keys))
+	for _, k := range keys {
+		inst := e.tunnels[k]
+		if inst == nil {
+			continue
+		}
+		instMap[k] = inst
+		snaps = append(snaps, tunnelSnap{
+			profileID:   inst.profileID,
+			profileName: inst.profileName,
+			configPath:  inst.configPath,
+			stateDir:    inst.stateDir,
+			state:       inst.tunnelState,
+			stateMsg:    inst.stateMessage,
+			serverAddr:  inst.serverAddress,
+			serverVer:   inst.serverVersion,
+			clientID:    inst.clientID,
+			fp:          inst.fingerprint,
+			caps:        append([]string(nil), inst.capabilities...),
+			rttMs:       inst.rttMs,
+			connectedAt: inst.connectedAt,
+			strict:      inst.strictSourceIP,
+			totalIn:     inst.totalIn.Load(),
+			totalOut:    inst.totalOut.Load(),
+		})
+	}
 	e.mu.RUnlock()
+
+	e.trafficMu.RLock()
+	aggRateIn := e.rateInBps
+	aggRateOut := e.rateOutBps
+	history := make([]TrafficSample, len(e.trafficHistory))
+	copy(history, e.trafficHistory)
+	for i := range snaps {
+		if inst := instMap[snaps[i].profileID]; inst != nil {
+			snaps[i].rateIn = inst.rateInBps
+			snaps[i].rateOut = inst.rateOutBps
+		}
+	}
+	e.trafficMu.RUnlock()
+
+	for i := range snaps {
+		if inst := instMap[snaps[i].profileID]; inst != nil {
+			inst.tofuMu.Lock()
+			if inst.tofuPending != nil && inst.tofuPending.Pending {
+				c := *inst.tofuPending
+				snaps[i].tofu = &c
+			}
+			inst.tofuMu.Unlock()
+		}
+	}
+
+	rules := e.GetRules(nil)
+	perTunnelRuleCount := make(map[string]int)
+	perTunnelActiveConns := make(map[string]int64)
+	var (
+		activeConns      int64
+		sourceIPReady    int
+		sourceIPTotal    int
+		sourceIPWarnings int
+	)
+	for _, r := range rules {
+		perTunnelRuleCount[r.ProfileID]++
+		perTunnelActiveConns[r.ProfileID] += r.ActiveConns
+		activeConns += r.ActiveConns
+		if r.PreserveSourceIP {
+			sourceIPTotal++
+			if r.Diagnostic.Health == platform.SourceIPHealthOK {
+				sourceIPReady++
+			}
+		}
+		if r.Diagnostic.Health == platform.SourceIPHealthFallback || r.Diagnostic.Health == platform.SourceIPHealthError {
+			sourceIPWarnings++
+		}
+	}
+
+	nowUnix := time.Now().Unix()
+	tunnels := make([]ProfileTunnelStatus, 0, len(snaps))
+	var (
+		runningTunnels   int
+		connectedTunnels int
+		sumBytesIn       uint64
+		sumBytesOut      uint64
+		sumRateIn        uint64
+		sumRateOut       uint64
+		focused          *ProfileTunnelStatus
+		firstConnected   *ProfileTunnelStatus
+		firstRunning     *ProfileTunnelStatus
+		firstTofu        *TofuChallenge
+		focusedTofu      *TofuChallenge
+		hasTofu          bool
+		hasActiveState   bool
+		activeState      TunnelState
+		hasErrorState    bool
+		errorState       TunnelState
+	)
+
+	focusTargetID := activeProfile.ID
+	if focusTargetID == "" {
+		focusTargetID = primaryID
+	}
+
+	for _, s := range snaps {
+		var uptime int64
+		if s.state == TunnelStateConnected && s.connectedAt > 0 {
+			uptime = nowUnix - s.connectedAt
+			if uptime < 0 {
+				uptime = 0
+			}
+		}
+		caps := s.caps
+		if caps == nil {
+			caps = []string{}
+		}
+		pts := ProfileTunnelStatus{
+			ProfileID:         s.profileID,
+			ProfileName:       s.profileName,
+			ConfigPath:        s.configPath,
+			StateDir:          s.stateDir,
+			TunnelState:       s.state,
+			StateMessage:      s.stateMsg,
+			ServerAddress:     s.serverAddr,
+			ServerVersion:     s.serverVer,
+			ClientID:          s.clientID,
+			Fingerprint:       s.fp,
+			Capabilities:      caps,
+			RTTMs:             s.rttMs,
+			UptimeSeconds:     uptime,
+			ConnectedAt:       s.connectedAt,
+			RuleCount:         perTunnelRuleCount[s.profileID],
+			ActiveConnections: perTunnelActiveConns[s.profileID],
+			TotalBytesIn:      s.totalIn,
+			TotalBytesOut:     s.totalOut,
+			RateInBps:         s.rateIn,
+			RateOutBps:        s.rateOut,
+			StrictSourceIP:    s.strict,
+			Tofu:              s.tofu,
+		}
+		tunnels = append(tunnels, pts)
+		idx := len(tunnels) - 1
+
+		sumBytesIn += pts.TotalBytesIn
+		sumBytesOut += pts.TotalBytesOut
+		sumRateIn += pts.RateInBps
+		sumRateOut += pts.RateOutBps
+
+		if pts.TunnelState != TunnelStateStopped {
+			runningTunnels++
+			if firstRunning == nil {
+				firstRunning = &tunnels[idx]
+			}
+		}
+		if pts.TunnelState == TunnelStateConnected {
+			connectedTunnels++
+			if firstConnected == nil {
+				firstConnected = &tunnels[idx]
+			}
+		}
+		if pts.Tofu != nil && pts.Tofu.Pending {
+			hasTofu = true
+			if firstTofu == nil {
+				firstTofu = pts.Tofu
+			}
+			if focusTargetID != "" && pts.ProfileID == focusTargetID {
+				focusedTofu = pts.Tofu
+			}
+		}
+		switch pts.TunnelState {
+		case TunnelStateConnecting, TunnelStateRegistering, TunnelStateReconnecting:
+			if !hasActiveState {
+				hasActiveState = true
+				activeState = pts.TunnelState
+			}
+		case TunnelStateAuthFailed, TunnelStateError:
+			if !hasErrorState {
+				hasErrorState = true
+				errorState = pts.TunnelState
+			}
+		}
+
+		if focusTargetID != "" && pts.ProfileID == focusTargetID {
+			focused = &tunnels[idx]
+		}
+	}
+
+	if focused == nil && primaryID != "" && primaryID != focusTargetID {
+		for i := range tunnels {
+			if tunnels[i].ProfileID == primaryID {
+				focused = &tunnels[i]
+				break
+			}
+		}
+	}
+	if focused == nil {
+		if firstConnected != nil {
+			focused = firstConnected
+		} else if firstRunning != nil {
+			focused = firstRunning
+		} else if len(tunnels) > 0 {
+			focused = &tunnels[0]
+		}
+	}
+
+	var (
+		state       = TunnelStateStopped
+		stateMsg    string
+		serverAddr  string
+		serverVer   string
+		clientID    string
+		fp          string
+		caps        = append([]string(nil), controlconn.ClientCapabilities...)
+		rttMs       int64
+		uptime      int64
+		connectedAt int64
+		strict      bool
+	)
+	if focused != nil {
+		stateMsg = focused.StateMessage
+		serverAddr = focused.ServerAddress
+		serverVer = focused.ServerVersion
+		clientID = focused.ClientID
+		fp = focused.Fingerprint
+		if len(focused.Capabilities) > 0 {
+			caps = append([]string(nil), focused.Capabilities...)
+		}
+		rttMs = focused.RTTMs
+		uptime = focused.UptimeSeconds
+		connectedAt = focused.ConnectedAt
+		strict = focused.StrictSourceIP
+	}
+
+	switch {
+	case hasTofu:
+		state = TunnelStateTofuPending
+	case connectedTunnels > 0:
+		state = TunnelStateConnected
+	case hasActiveState:
+		if focused != nil && (focused.TunnelState == TunnelStateConnecting || focused.TunnelState == TunnelStateRegistering || focused.TunnelState == TunnelStateReconnecting) {
+			state = focused.TunnelState
+		} else {
+			state = activeState
+		}
+	case hasErrorState:
+		if focused != nil && (focused.TunnelState == TunnelStateAuthFailed || focused.TunnelState == TunnelStateError) {
+			state = focused.TunnelState
+		} else {
+			state = errorState
+		}
+	default:
+		state = TunnelStateStopped
+	}
 
 	if serverAddr == "" && activeProfile.ServerAddr != "" {
 		port := activeProfile.ServerPort
@@ -1087,39 +1673,11 @@ func (e *Engine) OverviewStatus(svc platform.ServiceStatus, activeProfile Profil
 	if fp == "" {
 		fp = activeProfile.Fingerprint
 	}
-	if rec == nil && activeProfile.ID != "" {
+	if focused == nil && activeProfile.ID != "" {
 		strict = activeProfile.StrictSourceIP
 	}
 	if caps == nil {
 		caps = []string{}
-	}
-
-	var uptime int64
-	if state == TunnelStateConnected && connectedAt > 0 {
-		uptime = time.Now().Unix() - connectedAt
-		if uptime < 0 {
-			uptime = 0
-		}
-	}
-
-	rules := e.GetRules(nil)
-	var (
-		activeConns      int64
-		sourceIPReady    int
-		sourceIPTotal    int
-		sourceIPWarnings int
-	)
-	for _, r := range rules {
-		activeConns += r.ActiveConns
-		if r.PreserveSourceIP {
-			sourceIPTotal++
-			if r.Diagnostic.Health == platform.SourceIPHealthOK {
-				sourceIPReady++
-			}
-		}
-		if r.Diagnostic.Health == platform.SourceIPHealthFallback || r.Diagnostic.Health == platform.SourceIPHealthError {
-			sourceIPWarnings++
-		}
 	}
 
 	var (
@@ -1127,24 +1685,36 @@ func (e *Engine) OverviewStatus(svc platform.ServiceStatus, activeProfile Profil
 		wintunAdapter string
 		wintunIP      string
 	)
-	if rec != nil {
-		wintunActive, wintunAdapter, wintunIP = rec.WintunInfo()
+	if shared != nil {
+		wintunActive, wintunAdapter, wintunIP = shared.WintunInfo()
 	}
 
-	e.trafficMu.RLock()
-	rateIn := e.rateInBps
-	rateOut := e.rateOutBps
-	history := make([]TrafficSample, len(e.trafficHistory))
-	copy(history, e.trafficHistory)
-	e.trafficMu.RUnlock()
+	totalBytesIn := sumBytesIn
+	totalBytesOut := sumBytesOut
+	rateIn := sumRateIn
+	rateOut := sumRateOut
+	if len(tunnels) == 0 {
+		totalBytesIn = e.totalIn.Load()
+		totalBytesOut = e.totalOut.Load()
+		rateIn = aggRateIn
+		rateOut = aggRateOut
+	}
 
 	var tofuCopy *TofuChallenge
-	e.tofuMu.Lock()
-	if e.tofuPending != nil && e.tofuPending.Pending {
-		c := *e.tofuPending
+	if focusedTofu != nil {
+		c := *focusedTofu
 		tofuCopy = &c
+	} else if firstTofu != nil {
+		c := *firstTofu
+		tofuCopy = &c
+	} else {
+		e.tofuMu.Lock()
+		if e.tofuPending != nil && e.tofuPending.Pending {
+			c := *e.tofuPending
+			tofuCopy = &c
+		}
+		e.tofuMu.Unlock()
 	}
-	e.tofuMu.Unlock()
 
 	return OverviewStatus{
 		RuntimeMode:       runtimeMode,
@@ -1164,8 +1734,8 @@ func (e *Engine) OverviewStatus(svc platform.ServiceStatus, activeProfile Profil
 		ConnectedAt:       connectedAt,
 		RuleCount:         len(rules),
 		ActiveConnections: activeConns,
-		TotalBytesIn:      e.totalIn.Load(),
-		TotalBytesOut:     e.totalOut.Load(),
+		TotalBytesIn:      totalBytesIn,
+		TotalBytesOut:     totalBytesOut,
 		RateInBps:         rateIn,
 		RateOutBps:        rateOut,
 		SourceIPReady:     sourceIPReady,
@@ -1179,6 +1749,9 @@ func (e *Engine) OverviewStatus(svc platform.ServiceStatus, activeProfile Profil
 		Service:           svc,
 		Tofu:              tofuCopy,
 		TrafficHistory:    history,
+		Tunnels:           tunnels,
+		RunningTunnels:    runningTunnels,
+		ConnectedTunnels:  connectedTunnels,
 	}
 }
 
@@ -1296,6 +1869,14 @@ func (e *Engine) Close() {
 
 		_ = e.DisconnectVPN()
 		_ = e.StopTunnel()
+
+		e.mu.Lock()
+		shared := e.sharedSource
+		e.sharedSource = nil
+		e.mu.Unlock()
+		if shared != nil {
+			_ = shared.Close()
+		}
 
 		if e.logUnsub != nil {
 			e.logUnsub()

@@ -113,10 +113,15 @@ export function RuleDiagDrawer({
                 {rule.name}
               </h3>
               <div className="mono text-xs text-[var(--muted-foreground)] mt-1 flex items-center gap-1.5 flex-wrap">
+                {rule.profile_name && (
+                  <span className="pill-neutral px-1.5 py-0.5 rounded text-[11px] font-sans">
+                    {rule.profile_name}
+                  </span>
+                )}
                 <span className="uppercase pill-primary px-1.5 py-0.5 rounded text-[11px]">
                   {rule.protocol}
                 </span>
-                <span>{formatRemoteEndpoint(rule)}</span>
+                <span>{formatRemoteEndpoint(rule, rule.server_address)}</span>
                 <span>→</span>
                 <span>{formatLocalEndpoint(rule)}</span>
               </div>

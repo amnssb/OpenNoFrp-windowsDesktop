@@ -39,12 +39,16 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 import { RuleDiagDrawer } from '../components/RuleDiagDrawer';
 import { RuleEditorModal } from '../components/RuleEditorModal';
 
+function ruleCompositeKey(rule: RuleView): string {
+  return `${rule.profile_id ?? rule.client_id ?? 'local'}:${rule.id}`;
+}
+
 interface RulesPageProps {
   localRules: RuleView[];
   overview: OverviewStatus | null;
   activeProfile: Profile | null;
   initialHealthFilter?: 'all' | 'issue' | 'ok';
-  initialSelectedRuleId?: number | null;
+  initialSelectedRuleKey?: string | null;
   isActivePage?: boolean;
   onLocalRulesChange: (rules: RuleView[]) => void;
   onOpenSettings: () => void;
@@ -57,7 +61,7 @@ export function RulesPage({
   overview,
   activeProfile,
   initialHealthFilter = 'all',
-  initialSelectedRuleId = null,
+  initialSelectedRuleKey = null,
   isActivePage = true,
   onLocalRulesChange,
   onOpenSettings,
@@ -74,18 +78,19 @@ export function RulesPage({
   const [loadingPanel, setLoadingPanel] = useState(false);
 
   const [search, setSearch] = useState('');
+  const [profileFilter, setProfileFilter] = useState('all');
   const [protoFilter, setProtoFilter] = useState('all');
   const [healthFilter, setHealthFilter] = useState<'all' | 'issue' | 'ok'>(initialHealthFilter);
   const [refreshingDiag, setRefreshingDiag] = useState(false);
-  const [drawerRuleId, setDrawerRuleId] = useState<number | null>(initialSelectedRuleId);
+  const [drawerRuleKey, setDrawerRuleKey] = useState<string | null>(initialSelectedRuleKey);
 
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingRule, setEditingRule] = useState<RuleView | null>(null);
   const [openingEditor, setOpeningEditor] = useState(false);
-  const [mutatingRuleId, setMutatingRuleId] = useState<number | null>(null);
-  const [testingRuleId, setTestingRuleId] = useState<number | null>(null);
+  const [mutatingRuleKey, setMutatingRuleKey] = useState<string | null>(null);
+  const [testingRuleKey, setTestingRuleKey] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<RuleView | null>(null);
-  const [copiedRuleId, setCopiedRuleId] = useState<number | null>(null);
+  const [copiedRuleKey, setCopiedRuleKey] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const clientsSeqRef = useRef(0);
@@ -97,10 +102,10 @@ export function RulesPage({
   }, [initialHealthFilter]);
 
   useEffect(() => {
-    if (initialSelectedRuleId !== null) {
-      setDrawerRuleId(initialSelectedRuleId);
+    if (initialSelectedRuleKey !== null) {
+      setDrawerRuleKey(initialSelectedRuleKey);
     }
-  }, [initialSelectedRuleId]);
+  }, [initialSelectedRuleKey]);
 
   useEffect(() => {
     if (!hasPanelAPI && scope === 'panel') {
@@ -186,6 +191,18 @@ export function RulesPage({
     }
   }, [scope, hasPanelAPI, selectedClientId, loadPanelRules]);
 
+  const localProfiles = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const r of localRules) {
+      if (r.profile_id) {
+        map.set(r.profile_id, r.profile_name || r.profile_id);
+      }
+    }
+    return Array.from(map.entries()).map(([id, name]) => ({ id, name }));
+  }, [localRules]);
+
+  const showProfileBadges = scope === 'local' && localProfiles.length > 1;
+
   const sourceRules = scope === 'panel' ? panelRules : localRules;
   const isRemoteNode =
     scope === 'panel' && Boolean(selectedClientId) && selectedClientId !== overview?.client_id;
@@ -193,6 +210,9 @@ export function RulesPage({
   const filteredRules = useMemo(() => {
     const q = search.trim().toLowerCase();
     return sourceRules.filter((r) => {
+      if (scope === 'local' && profileFilter !== 'all' && r.profile_id !== profileFilter) {
+        return false;
+      }
       const proto = (r.protocol || '').toLowerCase();
       if (protoFilter !== 'all' && proto !== protoFilter) return false;
       const health = r.diagnostic?.health ?? 'plain';
@@ -201,10 +221,11 @@ export function RulesPage({
       if (q) {
         const hay = [
           r.name,
+          r.profile_name ?? '',
           r.protocol,
           r.domains ?? '',
           r.path_prefix ?? '',
-          formatRemoteEndpoint(r, overview?.server_address),
+          formatRemoteEndpoint(r, r.server_address || overview?.server_address),
           formatLocalEndpoint(r),
         ]
           .join(' ')
@@ -213,16 +234,24 @@ export function RulesPage({
       }
       return true;
     });
-  }, [sourceRules, search, protoFilter, healthFilter, overview?.server_address]);
+  }, [
+    sourceRules,
+    scope,
+    profileFilter,
+    search,
+    protoFilter,
+    healthFilter,
+    overview?.server_address,
+  ]);
 
   const drawerRule = useMemo(
-    () => sourceRules.find((r) => r.id === drawerRuleId) ?? null,
-    [sourceRules, drawerRuleId],
+    () => sourceRules.find((r) => ruleCompositeKey(r) === drawerRuleKey) ?? null,
+    [sourceRules, drawerRuleKey],
   );
 
   const handleScopeChange = (nextScope: 'local' | 'panel') => {
     if (nextScope === scope) return;
-    setDrawerRuleId(null);
+    setDrawerRuleKey(null);
     setScope(nextScope);
   };
 
@@ -285,7 +314,8 @@ export function RulesPage({
   };
 
   const handleToggleEnabled = async (rule: RuleView) => {
-    setMutatingRuleId(rule.id);
+    const key = ruleCompositeKey(rule);
+    setMutatingRuleKey(key);
     try {
       await desktopAPI.PanelSetRuleEnabled(rule.id, !rule.enabled);
       onNotify('success', `已${rule.enabled ? '禁用' : '启用'}规则「${rule.name}」`);
@@ -298,18 +328,19 @@ export function RulesPage({
     } catch (err) {
       onNotify('error', `切换规则状态失败: ${extractErrorMessage(err)}`);
     } finally {
-      setMutatingRuleId(null);
+      setMutatingRuleKey(null);
     }
   };
 
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return;
     const rule = deleteTarget;
-    setMutatingRuleId(rule.id);
+    const key = ruleCompositeKey(rule);
+    setMutatingRuleKey(key);
     try {
       await desktopAPI.PanelDeleteRule(rule.id);
       setDeleteTarget(null);
-      if (drawerRuleId === rule.id) setDrawerRuleId(null);
+      if (drawerRuleKey === key) setDrawerRuleKey(null);
       onNotify('success', `已删除规则「${rule.name}」`);
       if (scope === 'panel' && selectedClientId) {
         await loadPanelRules(selectedClientId);
@@ -320,20 +351,24 @@ export function RulesPage({
     } catch (err) {
       onNotify('error', `删除规则失败: ${extractErrorMessage(err)}`);
     } finally {
-      setMutatingRuleId(null);
+      setMutatingRuleKey(null);
     }
   };
 
   const handleCopyEndpoint = async (rule: RuleView) => {
-    const endpoint = formatRemoteEndpoint(rule, overview?.server_address);
+    const endpoint = formatRemoteEndpoint(
+      rule,
+      rule.server_address || overview?.server_address,
+    );
     const ok = await copyToClipboard(endpoint);
     if (ok) {
-      setCopiedRuleId(rule.id);
+      const key = ruleCompositeKey(rule);
+      setCopiedRuleKey(key);
       onNotify('info', `已复制公网入口: ${endpoint}`);
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = window.setTimeout(() => {
         copyTimerRef.current = null;
-        setCopiedRuleId(null);
+        setCopiedRuleKey(null);
       }, 1500);
     }
   };
@@ -347,7 +382,8 @@ export function RulesPage({
   };
 
   const handleQuickPortTest = async (rule: RuleView) => {
-    setTestingRuleId(rule.id);
+    const key = ruleCompositeKey(rule);
+    setTestingRuleKey(key);
     try {
       const host = rule.local_ip || '127.0.0.1';
       const res = await desktopAPI.TestLocalPort(host, rule.local_port);
@@ -362,7 +398,7 @@ export function RulesPage({
     } catch (err) {
       onNotify('error', `端口测试失败: ${extractErrorMessage(err)}`);
     } finally {
-      setTestingRuleId(null);
+      setTestingRuleKey(null);
     }
   };
 
@@ -388,7 +424,7 @@ export function RulesPage({
     return (
       <button
         type="button"
-        onClick={() => setDrawerRuleId(rule.id)}
+        onClick={() => setDrawerRuleKey(ruleCompositeKey(rule))}
         className={`${meta.pillClass} px-2.5 py-1 rounded-full text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer hover:opacity-90`}
       >
         <Icon className="w-3.5 h-3.5 shrink-0" />
@@ -480,7 +516,7 @@ export function RulesPage({
             <select
               value={selectedClientId}
               onChange={(e) => {
-                setDrawerRuleId(null);
+                setDrawerRuleKey(null);
                 setSelectedClientId(e.target.value);
               }}
               disabled={loadingPanel}
@@ -529,6 +565,22 @@ export function RulesPage({
             className="w-full text-xs input-field rounded-lg pl-8 pr-3 py-2"
           />
         </div>
+
+        {showProfileBadges && (
+          <select
+            value={profileFilter}
+            onChange={(e) => setProfileFilter(e.target.value)}
+            className="text-xs input-field rounded-lg px-3 py-2 cursor-pointer"
+            aria-label="配置档案筛选"
+          >
+            <option value="all">全部档案</option>
+            {localProfiles.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+        )}
 
         <select
           value={protoFilter}
@@ -607,22 +659,29 @@ export function RulesPage({
                 </tr>
               ) : (
                 filteredRules.map((rule) => {
-                  const busy = mutatingRuleId === rule.id;
-                  const testing = testingRuleId === rule.id;
+                  const key = ruleCompositeKey(rule);
+                  const busy = mutatingRuleKey === key;
+                  const testing = testingRuleKey === key;
                   const totalTraffic = (rule.bytes_in || 0) + (rule.bytes_out || 0);
-                  const publicEndpoint = formatRemoteEndpoint(rule, overview?.server_address);
-                  const openURL = getRuleOpenURL(rule, overview?.server_address);
+                  const effectiveServer = rule.server_address || overview?.server_address;
+                  const publicEndpoint = formatRemoteEndpoint(rule, effectiveServer);
+                  const openURL = getRuleOpenURL(rule, effectiveServer);
 
                   return (
                     <tr
-                      key={`${rule.client_id ?? 'local'}-${rule.id}`}
+                      key={key}
                       className={`row-hover ${rule.enabled ? '' : 'opacity-60'}`}
                     >
                       <td className="py-3 px-4 cell-pad">
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
                           <span className="font-medium text-sm text-[var(--foreground)]">
                             {rule.name}
                           </span>
+                          {showProfileBadges && rule.profile_name && (
+                            <span className="pill-neutral text-[10px] px-1.5 py-0.5 rounded font-medium">
+                              {rule.profile_name}
+                            </span>
+                          )}
                           {!rule.enabled && (
                             <span className="pill-neutral text-[10px] px-1.5 py-0.5 rounded">
                               已禁用
@@ -659,7 +718,7 @@ export function RulesPage({
                             title="复制公网入口"
                             aria-label="复制公网入口"
                           >
-                            {copiedRuleId === rule.id ? (
+                            {copiedRuleKey === key ? (
                               <Check className="w-3 h-3 text-[var(--success)]" />
                             ) : (
                               <Copy className="w-3 h-3" />
@@ -756,7 +815,7 @@ export function RulesPage({
                           )}
                           <button
                             type="button"
-                            onClick={() => setDrawerRuleId(rule.id)}
+                            onClick={() => setDrawerRuleKey(key)}
                             className="px-2.5 py-1.5 rounded-md btn-secondary text-[var(--primary)] font-medium cursor-pointer"
                           >
                             诊断详情
@@ -777,7 +836,7 @@ export function RulesPage({
         rule={drawerRule}
         refreshing={refreshingDiag}
         isRemoteNode={isRemoteNode}
-        onClose={() => setDrawerRuleId(null)}
+        onClose={() => setDrawerRuleKey(null)}
         onRefresh={() => void handleRefreshDiagnostics()}
         onInspectLogs={onInspectLogs}
       />
@@ -798,12 +857,12 @@ export function RulesPage({
         title="确认删除转发规则"
         message={
           deleteTarget
-            ? `确定要删除规则「${deleteTarget.name}」(${deleteTarget.protocol.toUpperCase()} ${formatRemoteEndpoint(deleteTarget, overview?.server_address)} → ${formatLocalEndpoint(deleteTarget)}) 吗？此操作将立即同步至服务端且不可撤销。`
+            ? `确定要删除规则「${deleteTarget.name}」(${deleteTarget.protocol.toUpperCase()} ${formatRemoteEndpoint(deleteTarget, deleteTarget.server_address || overview?.server_address)} → ${formatLocalEndpoint(deleteTarget)}) 吗？此操作将立即同步至服务端且不可撤销。`
             : ''
         }
         confirmLabel="确认删除"
         variant="danger"
-        busy={deleteTarget !== null && mutatingRuleId === deleteTarget.id}
+        busy={deleteTarget !== null && mutatingRuleKey === ruleCompositeKey(deleteTarget)}
         onConfirm={handleConfirmDelete}
         onCancel={() => setDeleteTarget(null)}
       />

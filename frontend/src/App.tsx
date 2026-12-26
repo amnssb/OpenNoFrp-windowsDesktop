@@ -68,9 +68,29 @@ function syncThemeStorage(theme: ThemePreference) {
 }
 
 type ConfirmAction =
-  | { type: 'stop'; activeConns: number }
-  | { type: 'switch'; profileId: string; profileName: string; activeConns: number }
+  | { type: 'stop_all'; activeConns: number }
+  | { type: 'stop_profile'; profileId: string; profileName: string; activeConns: number }
   | null;
+
+function collectPendingTofu(ov: OverviewStatus | null | undefined): TofuChallenge[] {
+  if (!ov) return [];
+  const result: TofuChallenge[] = [];
+  const seen = new Set<string>();
+  const add = (c: TofuChallenge | null | undefined) => {
+    if (!c || !c.pending) return;
+    const key = c.profile_id || c.address;
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    result.push(c);
+  };
+  if (Array.isArray(ov.tunnels)) {
+    for (const t of ov.tunnels) {
+      add(t.tofu);
+    }
+  }
+  add(ov.tofu);
+  return result;
+}
 
 export function App() {
   const [activePage, setActivePage] = useState<PageId>('overview');
@@ -82,14 +102,15 @@ export function App() {
   const [prefs, setPrefs] = useState<DesktopPreferences>(DEFAULT_PREFS);
   const [vpn, setVPN] = useState<VPNStatus | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckInfo | null>(null);
-  const [tofuChallenge, setTofuChallenge] = useState<TofuChallenge | null>(null);
+  const [tofuQueue, setTofuQueue] = useState<TofuChallenge[]>([]);
   const [diagnosticsReport, setDiagnosticsReport] = useState<EnvDiagnosticsReport | null>(
     null,
   );
 
   const [systemTheme, setSystemTheme] = useState<'light' | 'dark'>(resolveSystemTheme);
   const [switchingProfile, setSwitchingProfile] = useState(false);
-  const [tunnelBusy, setTunnelBusy] = useState(false);
+  const [busyProfiles, setBusyProfiles] = useState<Record<string, boolean>>({});
+  const [bulkBusy, setBulkBusy] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [backendOffline, setBackendOffline] = useState(false);
@@ -98,14 +119,14 @@ export function App() {
 
   // Cross-page navigation helpers
   const [rulesHealthFilter, setRulesHealthFilter] = useState<'all' | 'issue' | 'ok'>('all');
-  const [rulesSelectedId, setRulesSelectedId] = useState<number | null>(null);
+  const [rulesSelectedKey, setRulesSelectedKey] = useState<string | null>(null);
   const [logsSearchHint, setLogsSearchHint] = useState('');
 
   // Refs for lifecycle & async event coordination
   const didAutoOnboardRef = useRef(false);
   const wasDisconnectedRef = useRef(false);
-  const pendingConnectToastRef = useRef(false);
-  const prevTunnelStateRef = useRef<TunnelState | undefined>(undefined);
+  const pendingConnectProfilesRef = useRef<Set<string>>(new Set());
+  const prevStatesRef = useRef<Map<string, TunnelState>>(new Map());
 
   // Toast state with hover pause/resume and proper timer cleanup
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -217,14 +238,82 @@ export function App() {
     setProfiles(list);
   }, []);
 
+  const syncStatesAndTofu = useCallback(
+    (ov: OverviewStatus | null | undefined, emitToasts: boolean) => {
+      if (!ov) return;
+      const tunnels = ov.tunnels ?? [];
+      if (tunnels.length > 0) {
+        for (const t of tunnels) {
+          const prev = prevStatesRef.current.get(t.profile_id);
+          const next = t.tunnel_state;
+          prevStatesRef.current.set(t.profile_id, next);
+          if (emitToasts && pendingConnectProfilesRef.current.has(t.profile_id)) {
+            const label = t.profile_name || t.profile_id;
+            if (next === 'connected' && prev !== 'connected') {
+              pendingConnectProfilesRef.current.delete(t.profile_id);
+              notify('success', `「${label}」控制隧道已连接`);
+            } else if (next === 'error' || next === 'auth_failed') {
+              pendingConnectProfilesRef.current.delete(t.profile_id);
+              notify(
+                'error',
+                t.state_message
+                  ? `「${label}」: ${t.state_message}`
+                  : next === 'auth_failed'
+                    ? `「${label}」服务端认证失败，请检查 Token 或凭据`
+                    : `「${label}」控制隧道连接失败`,
+              );
+            }
+          }
+        }
+      } else {
+        const key = ov.active_profile_id || '__default__';
+        const prev = prevStatesRef.current.get(key);
+        const next = ov.tunnel_state;
+        prevStatesRef.current.set(key, next);
+        if (emitToasts && pendingConnectProfilesRef.current.has(key)) {
+          if (next === 'connected' && prev !== 'connected') {
+            pendingConnectProfilesRef.current.delete(key);
+            notify('success', '控制隧道已连接');
+          } else if (next === 'error' || next === 'auth_failed') {
+            pendingConnectProfilesRef.current.delete(key);
+            notify(
+              'error',
+              ov.state_message ||
+                (next === 'auth_failed'
+                  ? '服务端认证失败，请检查 Token 或凭据'
+                  : '控制隧道连接失败'),
+            );
+          }
+        }
+      }
+
+      const pending = collectPendingTofu(ov);
+      setTofuQueue((prev) => {
+        if (pending.length === 0) return [];
+        const map = new Map<string, TofuChallenge>();
+        for (const item of prev) {
+          if (item.pending) {
+            map.set(item.profile_id || item.address, item);
+          }
+        }
+        for (const item of pending) {
+          map.set(item.profile_id || item.address, item);
+        }
+        const validKeys = new Set(pending.map((p) => p.profile_id || p.address));
+        return Array.from(map.entries())
+          .filter(([k]) => validKeys.has(k))
+          .map(([, v]) => v);
+      });
+    },
+    [notify],
+  );
+
   const refreshOverview = useCallback(async () => {
     const nextOv = await desktopAPI.GetOverview();
     setOverview(nextOv);
-    if (nextOv?.tofu?.pending) {
-      setTofuChallenge(nextOv.tofu);
-    }
+    syncStatesAndTofu(nextOv, false);
     return nextOv;
-  }, []);
+  }, [syncStatesAndTofu]);
 
   const bootstrap = useCallback(async () => {
     const [ovRes, rulesRes, profRes, prefRes, vpnRes, logsRes] = await Promise.allSettled([
@@ -244,10 +333,7 @@ export function App() {
       anySuccess = true;
       loadedOv = ovRes.value;
       setOverview(ovRes.value);
-      prevTunnelStateRef.current = ovRes.value.tunnel_state;
-      if (ovRes.value.tofu?.pending) {
-        setTofuChallenge(ovRes.value.tofu);
-      }
+      syncStatesAndTofu(ovRes.value, false);
       if (
         Array.isArray(ovRes.value.traffic_history) &&
         ovRes.value.traffic_history.length > 0
@@ -314,30 +400,8 @@ export function App() {
       },
       onStatus: (status) => {
         if (!status) return;
-        const prevState = prevTunnelStateRef.current;
-        const nextState = status.tunnel_state;
-        prevTunnelStateRef.current = nextState;
-
-        if (pendingConnectToastRef.current) {
-          if (nextState === 'connected' && prevState !== 'connected') {
-            pendingConnectToastRef.current = false;
-            notify('success', '控制隧道已连接');
-          } else if (nextState === 'error' || nextState === 'auth_failed') {
-            pendingConnectToastRef.current = false;
-            notify(
-              'error',
-              status.state_message ||
-                (nextState === 'auth_failed'
-                  ? '服务端认证失败，请检查 Token 或凭据'
-                  : '控制隧道连接失败'),
-            );
-          }
-        }
-
+        syncStatesAndTofu(status, true);
         setOverview(status);
-        if (status.tofu) {
-          setTofuChallenge(status.tofu.pending ? status.tofu : null);
-        }
         if (Array.isArray(status.traffic_history) && status.traffic_history.length > 0) {
           liveStore.setTrafficSamples(status.traffic_history.slice(-120));
         }
@@ -368,16 +432,38 @@ export function App() {
         if (nextVPN) setVPN(nextVPN);
       },
       onTofu: (challenge) => {
-        setTofuChallenge(challenge?.pending ? challenge : null);
-        setOverview((prev) =>
-          prev
-            ? {
-                ...prev,
-                tofu: challenge,
-                tunnel_state: challenge?.pending ? 'tofu_pending' : prev.tunnel_state,
-              }
-            : prev,
-        );
+        const key = challenge?.profile_id || challenge?.address || '';
+        if (key) {
+          setTofuQueue((prev) => {
+            const filtered = prev.filter((c) => (c.profile_id || c.address) !== key);
+            return challenge?.pending ? [...filtered, challenge] : filtered;
+          });
+        }
+        setOverview((prev) => {
+          if (!prev) return prev;
+          const nextTunnels = prev.tunnels?.map((t) =>
+            challenge?.profile_id && t.profile_id === challenge.profile_id
+              ? {
+                  ...t,
+                  tofu: challenge,
+                  tunnel_state: challenge.pending ? ('tofu_pending' as TunnelState) : t.tunnel_state,
+                }
+              : t,
+          );
+          return {
+            ...prev,
+            tunnels: nextTunnels,
+            tofu:
+              !challenge?.profile_id || challenge.profile_id === prev.active_profile_id
+                ? challenge
+                : prev.tofu,
+            tunnel_state:
+              (!challenge?.profile_id || challenge.profile_id === prev.active_profile_id) &&
+              challenge?.pending
+                ? 'tofu_pending'
+                : prev.tunnel_state,
+          };
+        });
       },
       onNavigate: (page) => {
         if (PAGE_ORDER.includes(page)) {
@@ -385,7 +471,7 @@ export function App() {
         }
       },
     });
-  }, [bootstrap, notify]);
+  }, [bootstrap, notify, syncStatesAndTofu]);
 
   const activeProfile = useMemo(() => {
     const id = overview?.active_profile_id || prefs.active_profile;
@@ -427,119 +513,238 @@ export function App() {
     void handleSavePreferences({ ...prefs, theme: nextTheme });
   }, [prefs, handleSavePreferences]);
 
-  const performSwitchProfile = useCallback(
+  const handleSwitchProfile = useCallback(
     async (id: string) => {
+      if (!id || id === overview?.active_profile_id) return;
       setSwitchingProfile(true);
       try {
         const nextOv = await desktopAPI.ActivateProfile(id);
         setOverview(nextOv);
-        prevTunnelStateRef.current = nextOv.tunnel_state;
+        syncStatesAndTofu(nextOv, false);
         const nextRules = (await desktopAPI.GetRules()) ?? [];
         setRules(nextRules);
-        notify('success', `已切换至档案「${nextOv.active_profile_name || id}」`);
+        notify('success', `已切换焦点档案至「${nextOv.active_profile_name || id}」`);
       } catch (err) {
         notify('error', `切换配置档案失败: ${extractErrorMessage(err)}`);
       } finally {
         setSwitchingProfile(false);
       }
     },
-    [notify],
+    [overview?.active_profile_id, notify, syncStatesAndTofu],
   );
 
-  const handleSwitchProfile = useCallback(
+  const setProfileBusy = useCallback((id: string, busy: boolean) => {
+    setBusyProfiles((prev) => {
+      if (busy) return { ...prev, [id]: true };
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  }, []);
+
+  const handleStartProfileTunnel = useCallback(
     async (id: string) => {
-      if (!id || id === overview?.active_profile_id) return;
-      const activeConns = overview?.active_connections ?? 0;
+      if (!id) return;
+      setProfileBusy(id, true);
+      pendingConnectProfilesRef.current.add(id);
+      const target = profiles.find((p) => p.id === id);
+      notify('info', `正在连接「${target?.name || id}」…`);
+      try {
+        await desktopAPI.StartProfileTunnel(id);
+        const nextOv = await refreshOverview();
+        const t = nextOv?.tunnels?.find((item) => item.profile_id === id);
+        const st = t?.tunnel_state ?? (id === nextOv?.active_profile_id ? nextOv?.tunnel_state : undefined);
+        if (st === 'connected' && pendingConnectProfilesRef.current.has(id)) {
+          pendingConnectProfilesRef.current.delete(id);
+          notify('success', `「${target?.name || id}」控制隧道已连接`);
+        } else if (
+          (st === 'error' || st === 'auth_failed') &&
+          pendingConnectProfilesRef.current.has(id)
+        ) {
+          pendingConnectProfilesRef.current.delete(id);
+          notify('error', t?.state_message || nextOv?.state_message || '控制隧道连接失败');
+        }
+      } catch (err) {
+        pendingConnectProfilesRef.current.delete(id);
+        notify('error', `启动隧道失败: ${extractErrorMessage(err)}`);
+      } finally {
+        setProfileBusy(id, false);
+      }
+    },
+    [notify, profiles, refreshOverview, setProfileBusy],
+  );
+
+  const performStopProfileTunnel = useCallback(
+    async (id: string) => {
+      setProfileBusy(id, true);
+      pendingConnectProfilesRef.current.delete(id);
+      const target = profiles.find((p) => p.id === id);
+      try {
+        await desktopAPI.StopProfileTunnel(id);
+        await refreshOverview();
+        notify('info', `已停止「${target?.name || id}」控制隧道`);
+      } catch (err) {
+        notify('error', `停止隧道失败: ${extractErrorMessage(err)}`);
+      } finally {
+        setProfileBusy(id, false);
+      }
+    },
+    [notify, profiles, refreshOverview, setProfileBusy],
+  );
+
+  const handleStopProfileTunnel = useCallback(
+    (id: string) => {
+      if (!id) return;
+      const t = overview?.tunnels?.find((item) => item.profile_id === id);
+      const activeConns =
+        t?.active_connections ??
+        (id === overview?.active_profile_id ? (overview?.active_connections ?? 0) : 0);
       if (activeConns > 0) {
         const target = profiles.find((p) => p.id === id);
         setConfirmAction({
-          type: 'switch',
+          type: 'stop_profile',
           profileId: id,
-          profileName: target?.name || id,
+          profileName: t?.profile_name || target?.name || id,
           activeConns,
         });
         return;
       }
-      await performSwitchProfile(id);
+      void performStopProfileTunnel(id);
     },
-    [overview?.active_profile_id, overview?.active_connections, profiles, performSwitchProfile],
+    [overview?.active_profile_id, overview?.active_connections, overview?.tunnels, performStopProfileTunnel, profiles],
   );
 
-  const handleStartTunnel = useCallback(async () => {
-    setTunnelBusy(true);
-    pendingConnectToastRef.current = true;
-    notify('info', '正在连接…');
-    try {
-      await desktopAPI.StartTunnel();
-      const nextOv = await refreshOverview();
-      if (nextOv?.tunnel_state === 'connected' && pendingConnectToastRef.current) {
-        pendingConnectToastRef.current = false;
-        notify('success', '控制隧道已连接');
-      } else if (
-        (nextOv?.tunnel_state === 'error' || nextOv?.tunnel_state === 'auth_failed') &&
-        pendingConnectToastRef.current
-      ) {
-        pendingConnectToastRef.current = false;
-        notify('error', nextOv.state_message || '控制隧道连接失败');
+  const handleReconnectProfileTunnel = useCallback(
+    async (id: string) => {
+      if (!id) return;
+      setProfileBusy(id, true);
+      pendingConnectProfilesRef.current.add(id);
+      const target = profiles.find((p) => p.id === id);
+      notify('info', `正在重连「${target?.name || id}」…`);
+      try {
+        await desktopAPI.ReconnectProfileTunnel(id);
+        const nextOv = await refreshOverview();
+        const t = nextOv?.tunnels?.find((item) => item.profile_id === id);
+        const st = t?.tunnel_state ?? (id === nextOv?.active_profile_id ? nextOv?.tunnel_state : undefined);
+        if (st === 'connected' && pendingConnectProfilesRef.current.has(id)) {
+          pendingConnectProfilesRef.current.delete(id);
+          notify('success', `「${target?.name || id}」控制隧道已重新连接`);
+        }
+      } catch (err) {
+        pendingConnectProfilesRef.current.delete(id);
+        notify('error', `重连失败: ${extractErrorMessage(err)}`);
+      } finally {
+        setProfileBusy(id, false);
       }
-    } catch (err) {
-      pendingConnectToastRef.current = false;
-      notify('error', `启动隧道失败: ${extractErrorMessage(err)}`);
-    } finally {
-      setTunnelBusy(false);
-    }
-  }, [notify, refreshOverview]);
+    },
+    [notify, profiles, refreshOverview, setProfileBusy],
+  );
 
-  const performStopTunnel = useCallback(async () => {
-    setTunnelBusy(true);
-    pendingConnectToastRef.current = false;
+  const handleStartAllProfiles = useCallback(async () => {
+    setBulkBusy(true);
+    for (const p of profiles) {
+      pendingConnectProfilesRef.current.add(p.id);
+    }
+    notify('info', '正在启动全部配置档案隧道…');
+    try {
+      await desktopAPI.StartAllProfiles();
+      await refreshOverview();
+    } catch (err) {
+      notify('error', `批量启动隧道失败: ${extractErrorMessage(err)}`);
+    } finally {
+      setBulkBusy(false);
+    }
+  }, [notify, profiles, refreshOverview]);
+
+  const performStopAllTunnels = useCallback(async () => {
+    setBulkBusy(true);
+    pendingConnectProfilesRef.current.clear();
     try {
       await desktopAPI.StopTunnel();
       await refreshOverview();
-      notify('info', '已停止控制隧道');
+      notify('info', '已停止全部控制隧道');
     } catch (err) {
-      notify('error', `停止隧道失败: ${extractErrorMessage(err)}`);
+      notify('error', `停止全部隧道失败: ${extractErrorMessage(err)}`);
     } finally {
-      setTunnelBusy(false);
+      setBulkBusy(false);
     }
   }, [notify, refreshOverview]);
 
-  const handleStopTunnel = useCallback(() => {
-    const activeConns = overview?.active_connections ?? 0;
+  const handleStopAllTunnels = useCallback(() => {
+    const tunnelConns =
+      overview?.tunnels?.reduce((sum, t) => sum + (t.active_connections || 0), 0) ?? 0;
+    const activeConns = Math.max(overview?.active_connections ?? 0, tunnelConns);
     if (activeConns > 0) {
-      setConfirmAction({ type: 'stop', activeConns });
+      setConfirmAction({ type: 'stop_all', activeConns });
       return;
     }
-    void performStopTunnel();
-  }, [overview?.active_connections, performStopTunnel]);
+    void performStopAllTunnels();
+  }, [overview?.active_connections, overview?.tunnels, performStopAllTunnels]);
+
+  const handleStartTunnel = useCallback(async () => {
+    const id = activeProfile?.id || overview?.active_profile_id;
+    if (id) {
+      await handleStartProfileTunnel(id);
+      return;
+    }
+    const key = '__default__';
+    setProfileBusy(key, true);
+    pendingConnectProfilesRef.current.add(key);
+    notify('info', '正在连接…');
+    try {
+      await desktopAPI.StartTunnel();
+      await refreshOverview();
+    } catch (err) {
+      pendingConnectProfilesRef.current.delete(key);
+      notify('error', `启动隧道失败: ${extractErrorMessage(err)}`);
+    } finally {
+      setProfileBusy(key, false);
+    }
+  }, [activeProfile?.id, handleStartProfileTunnel, notify, overview?.active_profile_id, refreshOverview, setProfileBusy]);
+
+  const handleStopTunnel = useCallback(() => {
+    const id = activeProfile?.id || overview?.active_profile_id;
+    if (id) {
+      handleStopProfileTunnel(id);
+      return;
+    }
+    const activeConns = overview?.active_connections ?? 0;
+    if (activeConns > 0) {
+      setConfirmAction({ type: 'stop_all', activeConns });
+      return;
+    }
+    void performStopAllTunnels();
+  }, [activeProfile?.id, handleStopProfileTunnel, overview?.active_connections, overview?.active_profile_id, performStopAllTunnels]);
 
   const handleReconnectTunnel = useCallback(async () => {
-    setTunnelBusy(true);
-    pendingConnectToastRef.current = true;
+    const id = activeProfile?.id || overview?.active_profile_id;
+    if (id) {
+      await handleReconnectProfileTunnel(id);
+      return;
+    }
+    const key = '__default__';
+    setProfileBusy(key, true);
+    pendingConnectProfilesRef.current.add(key);
     notify('info', '正在重新连接…');
     try {
       await desktopAPI.ReconnectTunnel();
-      const nextOv = await refreshOverview();
-      if (nextOv?.tunnel_state === 'connected' && pendingConnectToastRef.current) {
-        pendingConnectToastRef.current = false;
-        notify('success', '控制隧道已重新连接');
-      }
+      await refreshOverview();
     } catch (err) {
-      pendingConnectToastRef.current = false;
+      pendingConnectProfilesRef.current.delete(key);
       notify('error', `重连失败: ${extractErrorMessage(err)}`);
     } finally {
-      setTunnelBusy(false);
+      setProfileBusy(key, false);
     }
-  }, [notify, refreshOverview]);
+  }, [activeProfile?.id, handleReconnectProfileTunnel, notify, overview?.active_profile_id, refreshOverview, setProfileBusy]);
 
   const handleConfirmAction = async () => {
     if (!confirmAction) return;
     setConfirmBusy(true);
     try {
-      if (confirmAction.type === 'stop') {
-        await performStopTunnel();
-      } else if (confirmAction.type === 'switch') {
-        await performSwitchProfile(confirmAction.profileId);
+      if (confirmAction.type === 'stop_all') {
+        await performStopAllTunnels();
+      } else if (confirmAction.type === 'stop_profile') {
+        await performStopProfileTunnel(confirmAction.profileId);
       }
       setConfirmAction(null);
     } finally {
@@ -547,9 +752,14 @@ export function App() {
     }
   };
 
-  const handleRespondTofu = async (accept: boolean) => {
-    await desktopAPI.RespondTofu(accept);
-    setTofuChallenge(null);
+  const handleRespondTofu = async (accept: boolean, profileId?: string) => {
+    await desktopAPI.RespondProfileTofu(profileId ?? '', accept);
+    setTofuQueue((prev) => {
+      if (profileId) {
+        return prev.filter((c) => c.profile_id !== profileId);
+      }
+      return prev.slice(1);
+    });
     await refreshOverview();
     notify(
       accept ? 'success' : 'warning',
@@ -583,22 +793,27 @@ export function App() {
   const handleOnboardingApplied = useCallback(
     (nextOverview: OverviewStatus) => {
       setOverview(nextOverview);
-      prevTunnelStateRef.current = nextOverview.tunnel_state;
+      syncStatesAndTofu(nextOverview, false);
       void reloadProfiles();
       void desktopAPI
         .GetRules()
         .then((r) => setRules(r ?? []))
         .catch(() => {});
     },
-    [reloadProfiles],
+    [reloadProfiles, syncStatesAndTofu],
   );
 
   const handleSelectPage = useCallback((page: PageId) => {
     setActivePage(page);
     setRulesHealthFilter('all');
-    setRulesSelectedId(null);
+    setRulesSelectedKey(null);
     setLogsSearchHint('');
   }, []);
+
+  const focusedTunnelBusy = Boolean(
+    bulkBusy ||
+      busyProfiles[activeProfile?.id || overview?.active_profile_id || '__default__'],
+  );
 
   // Global keyboard shortcuts: Ctrl+1..6, Ctrl+F, Ctrl+R
   useEffect(() => {
@@ -624,7 +839,7 @@ export function App() {
 
       if (key === 'r') {
         e.preventDefault();
-        if (overview?.server_address && !tunnelBusy) {
+        if (overview?.server_address && !focusedTunnelBusy) {
           void handleReconnectTunnel();
         }
       }
@@ -632,7 +847,7 @@ export function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleSelectPage, overview?.server_address, tunnelBusy, handleReconnectTunnel]);
+  }, [handleSelectPage, overview?.server_address, focusedTunnelBusy, handleReconnectTunnel]);
 
   const fontScaleClass =
     prefs.font_size === 'sm'
@@ -713,21 +928,32 @@ export function App() {
             <div className={activePage === 'overview' ? '' : 'hidden'}>
               <OverviewPage
                 overview={overview}
+                profiles={profiles}
                 rules={rules}
                 resolvedTheme={resolvedTheme}
-                tunnelBusy={tunnelBusy}
+                tunnelBusy={focusedTunnelBusy}
+                busyProfiles={busyProfiles}
+                bulkBusy={bulkBusy}
                 onStartTunnel={() => void handleStartTunnel()}
                 onStopTunnel={handleStopTunnel}
                 onReconnectTunnel={() => void handleReconnectTunnel()}
+                onStartProfileTunnel={(id) => void handleStartProfileTunnel(id)}
+                onStopProfileTunnel={handleStopProfileTunnel}
+                onReconnectProfileTunnel={(id) => void handleReconnectProfileTunnel(id)}
+                onStartAllProfiles={() => void handleStartAllProfiles()}
+                onStopAllTunnels={handleStopAllTunnels}
+                onSwitchProfile={(id) => void handleSwitchProfile(id)}
                 onOpenOnboarding={() => setOnboardingOpen(true)}
                 onOpenRules={(issueOnly) => {
                   setRulesHealthFilter(issueOnly ? 'issue' : 'all');
-                  setRulesSelectedId(null);
+                  setRulesSelectedKey(null);
                   setActivePage('rules');
                 }}
                 onInspectRule={(rule) => {
                   setRulesHealthFilter('all');
-                  setRulesSelectedId(rule.id);
+                  setRulesSelectedKey(
+                    `${rule.profile_id ?? rule.client_id ?? 'local'}:${rule.id}`,
+                  );
                   setActivePage('rules');
                 }}
               />
@@ -739,7 +965,7 @@ export function App() {
                 overview={overview}
                 activeProfile={activeProfile}
                 initialHealthFilter={rulesHealthFilter}
-                initialSelectedRuleId={rulesSelectedId}
+                initialSelectedRuleKey={rulesSelectedKey}
                 isActivePage={activePage === 'rules'}
                 onLocalRulesChange={setRules}
                 onOpenSettings={() => handleSelectPage('settings')}
@@ -786,11 +1012,14 @@ export function App() {
                 activeProfileId={overview?.active_profile_id || prefs.active_profile}
                 prefs={prefs}
                 overview={overview}
+                busyProfiles={busyProfiles}
                 updateInfo={updateInfo}
                 checkingUpdate={checkingUpdate}
                 onProfilesReload={reloadProfiles}
                 onSwitchProfile={handleSwitchProfile}
-                onReconnectTunnel={handleReconnectTunnel}
+                onStartProfileTunnel={(id) => void handleStartProfileTunnel(id)}
+                onStopProfileTunnel={handleStopProfileTunnel}
+                onReconnectProfileTunnel={handleReconnectProfileTunnel}
                 onSavePreferences={handleSavePreferences}
                 onCheckUpdate={handleCheckUpdate}
                 onNotify={notify}
@@ -807,21 +1036,24 @@ export function App() {
         />
 
         <TofuModal
-          challenge={tofuChallenge ?? overview?.tofu}
+          challenge={tofuQueue[0] ?? null}
+          queueTotal={tofuQueue.length}
           onRespond={handleRespondTofu}
         />
 
         <ConfirmDialog
           open={confirmAction !== null}
           title={
-            confirmAction?.type === 'switch' ? '确认切换配置档案' : '确认断开控制隧道'
+            confirmAction?.type === 'stop_profile'
+              ? `确认断开「${confirmAction.profileName}」`
+              : '确认断开全部控制隧道'
           }
           message={
-            confirmAction?.type === 'switch'
-              ? `当前有 ${confirmAction.activeConns} 个活跃连接，切换至「${confirmAction.profileName}」将断开 ${confirmAction.activeConns} 个活跃连接，是否继续？`
-              : `当前有 ${confirmAction?.activeConns ?? 0} 个活跃连接，断开隧道将断开 ${confirmAction?.activeConns ?? 0} 个活跃连接，是否继续？`
+            confirmAction?.type === 'stop_profile'
+              ? `「${confirmAction.profileName}」当前有 ${confirmAction.activeConns} 个活跃连接，断开隧道将中断这些连接，是否继续？`
+              : `当前共有 ${confirmAction?.activeConns ?? 0} 个活跃连接，停止全部隧道将中断这些连接，是否继续？`
           }
-          confirmLabel={confirmAction?.type === 'switch' ? '切换并断开' : '断开隧道'}
+          confirmLabel={confirmAction?.type === 'stop_profile' ? '断开隧道' : '全部停止'}
           variant="warning"
           busy={confirmBusy}
           onConfirm={handleConfirmAction}
