@@ -563,7 +563,12 @@ func (e *Engine) stopTunnelLocked() error {
 	cancel := e.tunnelCancel
 	done := e.tunnelDone
 	rec := e.reconciler
+	state := e.tunnelState
 	e.mu.RUnlock()
+
+	if cancel == nil && done == nil && state == TunnelStateStopped {
+		return nil
+	}
 
 	// Unblock any pending TOFU dialog cleanly.
 	e.cancelPendingTofu()

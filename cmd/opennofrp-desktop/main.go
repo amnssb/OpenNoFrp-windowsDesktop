@@ -90,13 +90,43 @@ func main() {
 
 	application, err := app.NewApp(app.AppOptions{})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "opennofrp-desktop init failed: %v\n", err)
+		reportGUIFatal("OpenNoFrp Desktop 启动失败", fmt.Errorf("init failed: %w", err))
 		os.Exit(1)
 	}
 	if err := runGUI(application); err != nil {
-		fmt.Fprintf(os.Stderr, "opennofrp-desktop gui failed: %v\n", err)
+		reportGUIFatal("OpenNoFrp Desktop 运行失败", fmt.Errorf("gui failed: %w", err))
 		os.Exit(1)
 	}
+}
+
+func reportGUIFatal(title string, err error) {
+	if err == nil {
+		return
+	}
+	msg := err.Error()
+	fmt.Fprintf(os.Stderr, "opennofrp-desktop %s: %v\n", title, err)
+
+	line := fmt.Sprintf("[%s] %s: %s\n", time.Now().Format(time.RFC3339), title, msg)
+	appendFatalLog := func(logPath string) error {
+		if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+			return err
+		}
+		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		_, err = f.WriteString(line)
+		return err
+	}
+
+	primaryPath := filepath.Join(app.DefaultDesktopStoreDir(), "logs", "gui-error.log")
+	if writeErr := appendFatalLog(primaryPath); writeErr != nil {
+		fallbackPath := filepath.Join(os.TempDir(), "opennofrp-gui-error.log")
+		_ = appendFatalLog(fallbackPath)
+	}
+
+	showGUIFatalBox(title, msg)
 }
 
 func printUsage() {

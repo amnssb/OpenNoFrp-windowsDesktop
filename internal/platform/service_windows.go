@@ -139,35 +139,39 @@ type readOnlyServiceConfig struct {
 }
 
 func queryServiceConfigReadOnly(hSvc windows.Handle) (readOnlyServiceConfig, error) {
-	bufSize := uint32(4096)
-	buf := make([]byte, bufSize)
-	var needed uint32
-	err := windows.QueryServiceConfig(
-		hSvc,
-		(*windows.QUERY_SERVICE_CONFIG)(unsafe.Pointer(&buf[0])),
-		bufSize,
-		&needed,
-	)
-	if errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) && needed > 0 {
-		buf = make([]byte, needed)
-		err = windows.QueryServiceConfig(
+	n := uint32(4096)
+	var buf []uint64
+	for attempt := 0; attempt < 4; attempt++ {
+		words := (uint64(n) + 7) / 8
+		if words == 0 {
+			words = 1
+		}
+		buf = make([]uint64, words)
+		bufBytes := uint32(len(buf) * 8)
+		var needed uint32
+		err := windows.QueryServiceConfig(
 			hSvc,
 			(*windows.QUERY_SERVICE_CONFIG)(unsafe.Pointer(&buf[0])),
-			needed,
+			bufBytes,
 			&needed,
 		)
+		if err == nil {
+			qsc := (*windows.QUERY_SERVICE_CONFIG)(unsafe.Pointer(&buf[0]))
+			res := readOnlyServiceConfig{
+				displayName:    windows.UTF16PtrToString(qsc.DisplayName),
+				account:        windows.UTF16PtrToString(qsc.ServiceStartName),
+				startType:      mapWin32StartType(qsc.StartType),
+				binaryPathName: windows.UTF16PtrToString(qsc.BinaryPathName),
+			}
+			runtime.KeepAlive(buf)
+			return res, nil
+		}
+		if !errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) || needed <= bufBytes {
+			return readOnlyServiceConfig{}, err
+		}
+		n = needed
 	}
-	if err != nil {
-		return readOnlyServiceConfig{}, err
-	}
-
-	qsc := (*windows.QUERY_SERVICE_CONFIG)(unsafe.Pointer(&buf[0]))
-	return readOnlyServiceConfig{
-		displayName:    windows.UTF16PtrToString(qsc.DisplayName),
-		account:        windows.UTF16PtrToString(qsc.ServiceStartName),
-		startType:      mapWin32StartType(qsc.StartType),
-		binaryPathName: windows.UTF16PtrToString(qsc.BinaryPathName),
-	}, nil
+	return readOnlyServiceConfig{}, fmt.Errorf("query service config: buffer remained insufficient")
 }
 
 func mapWin32ServiceState(state svc.State) ServiceState {
