@@ -321,7 +321,9 @@ This package embeds WireGuard LLC's Wintun driver binaries. See WINTUN-LICENSE.t
                 $SetupName = "OpenNoFrp-windowsDesktop-$CleanVersion-windows-$TargetArch-setup.exe"
                 $SetupPath = Join-Path $OutPath $SetupName
                 Write-Step "Building NSIS installer $SetupName"
-                & $Makensis `
+                $MakensisOut = & $Makensis `
+                    "/INPUTCHARSET" `
+                    "UTF8" `
                     "/DPRODUCT_VERSION=$CleanVersion" `
                     "/DPRODUCT_VERSION_4=$Version4" `
                     "/DBUILD_ARCH=$TargetArch" `
@@ -329,9 +331,12 @@ This package embeds WireGuard LLC's Wintun driver binaries. See WINTUN-LICENSE.t
                     "/DWINTUN_LICENSE=$WintunLicense" `
                     "/DAPP_ICON=$AppIcon" `
                     "/DOUT_FILE=$SetupPath" `
-                    $NsisScript
+                    $NsisScript 2>&1 | ForEach-Object { Write-Host $_; $_ }
                 if ($LASTEXITCODE -ne 0) {
                     throw "makensis failed for windows/$TargetArch with exit code $LASTEXITCODE"
+                }
+                if (($MakensisOut | Out-String) -match 'unknown variable/constant') {
+                    throw "makensis emitted unknown variable/constant warning for windows/$TargetArch"
                 }
                 $ProducedFiles.Add($SetupPath)
             }

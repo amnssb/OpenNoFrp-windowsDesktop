@@ -1,4 +1,4 @@
-; OpenNoFrp Desktop - Windows NSIS Installer Script (MUI2)
+﻿; OpenNoFrp Desktop - Windows NSIS Installer Script (MUI2)
 ; Supports:
 ;   - Simplified Chinese & English UI
 ;   - Custom install directory (non-C drive supported, default $PROGRAMFILES64\OpenNoFrp Desktop)
@@ -170,8 +170,11 @@ LangString STR_SERVICE_INSTALL_FAIL ${LANG_SIMPCHINESE} "注册 OpenNoFrpClient 
 
 LangString STR_UNINST_KEEP_DATA ${LANG_SIMPCHINESE} "是否保留位于以下目录的配置、客户端凭据与日志？$\r$\n$\r$\n$DataDir$\r$\n$\r$\n选择「是」保留数据以便重装或迁移（推荐）；选择「否」将删除 OpenNoFrp 配置文件与日志。"
 LangString STR_UNINST_SHORTCUT ${LANG_SIMPCHINESE} "卸载 OpenNoFrp Desktop"
-LangString STR_X64_REQUIRED ${LANG_SIMPCHINESE} "此安装包为 64 位 Windows 构建，无法在 32 位系统上运行。"
-LangString STR_ARM64_REQUIRED ${LANG_SIMPCHINESE} "此安装包为 ARM64 架构 Windows 构建，无法在当前系统架构上运行。"
+!if "${BUILD_ARCH}" == "arm64"
+  LangString STR_ARM64_REQUIRED ${LANG_SIMPCHINESE} "此安装包为 ARM64 架构 Windows 构建，无法在当前系统架构上运行。"
+!else
+  LangString STR_X64_REQUIRED ${LANG_SIMPCHINESE} "此安装包为 64 位 Windows 构建，无法在 32 位系统上运行。"
+!endif
 
 ; English strings
 LangString STR_DATADIR_TITLE ${LANG_ENGLISH} "Choose Data Location"
@@ -199,8 +202,11 @@ LangString STR_SERVICE_INSTALL_FAIL ${LANG_ENGLISH} "Registering the OpenNoFrpCl
 
 LangString STR_UNINST_KEEP_DATA ${LANG_ENGLISH} "Keep existing OpenNoFrp configuration, credentials, and logs in:$\r$\n$\r$\n$DataDir$\r$\n$\r$\nClick Yes to preserve your data (Recommended), or No to remove OpenNoFrp configuration and log files."
 LangString STR_UNINST_SHORTCUT ${LANG_ENGLISH} "Uninstall OpenNoFrp Desktop"
-LangString STR_X64_REQUIRED ${LANG_ENGLISH} "This installer targets 64-bit Windows and cannot run on a 32-bit OS."
-LangString STR_ARM64_REQUIRED ${LANG_ENGLISH} "This installer targets Windows ARM64 and cannot run on the current system architecture."
+!if "${BUILD_ARCH}" == "arm64"
+  LangString STR_ARM64_REQUIRED ${LANG_ENGLISH} "This installer targets Windows ARM64 and cannot run on the current system architecture."
+!else
+  LangString STR_X64_REQUIRED ${LANG_ENGLISH} "This installer targets 64-bit Windows and cannot run on a 32-bit OS."
+!endif
 
 ; -----------------------------------------------------------------------------
 ; Helper Functions
@@ -306,7 +312,7 @@ Function .onInit
   ; Load previously configured DataDir if upgrading, else default to %ProgramData%\OpenNoFrp\client
   ReadRegStr $DataDir HKLM "${REG_APP_KEY}" "DataDir"
   ${If} $DataDir == ""
-    StrCpy $DataDir "$COMMONAPPDATA\OpenNoFrp\client"
+    StrCpy $DataDir "$APPDATA\OpenNoFrp\client"
   ${EndIf}
 
   ; Allow overriding DataDir via silent CLI flag: /DATADIR="D:\OpenNoFrpData"
@@ -521,7 +527,7 @@ Function un.onInit
 
   ReadRegStr $DataDir HKLM "${REG_APP_KEY}" "DataDir"
   ${If} $DataDir == ""
-    StrCpy $DataDir "$COMMONAPPDATA\OpenNoFrp\client"
+    StrCpy $DataDir "$APPDATA\OpenNoFrp\client"
   ${EndIf}
 FunctionEnd
 
