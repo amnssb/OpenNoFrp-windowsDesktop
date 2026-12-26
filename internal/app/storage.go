@@ -40,21 +40,52 @@ type desktopStoreFile struct {
 	VPNLeases   []storedVPNLease    `json:"vpn_leases"`
 }
 
+type cachedHydration struct {
+	cfgExists  bool
+	cfgMtime   time.Time
+	credExists bool
+	credMtime  time.Time
+	pinExists  bool
+	pinMtime   time.Time
+	base       Profile
+}
+
 // DesktopStore persists desktop-only metadata (profiles index, UI preferences,
 // Panel API bindings, and saved Temporary VPN leases) in an ACL-protected JSON
 // file while keeping actual tunnel configuration in OpenNoFrp-compatible
 // client.toml / client_credentials.toml / server-pin.toml files.
 type DesktopStore struct {
-	mu      sync.RWMutex
-	baseDir string
-	path    string
-	data    desktopStoreFile
+	mu           sync.RWMutex
+	baseDir      string
+	path         string
+	data         desktopStoreFile
+	hydrateMu    sync.Mutex
+	hydrateCache map[string]cachedHydration
+}
+
+// IsPortableMode reports whether portable.flag exists alongside the running executable.
+func IsPortableMode() bool {
+	exe, err := os.Executable()
+	if err != nil || exe == "" {
+		return false
+	}
+	flagPath := filepath.Join(filepath.Dir(exe), "portable.flag")
+	info, err := os.Stat(flagPath)
+	return err == nil && !info.IsDir()
 }
 
 // DefaultDesktopStoreDir returns the per-user directory for desktop UI metadata.
 func DefaultDesktopStoreDir() string {
 	if v := strings.TrimSpace(os.Getenv("OPENNOFRP_DESKTOP_DIR")); v != "" {
 		return v
+	}
+	if IsPortableMode() {
+		if exe, err := os.Executable(); err == nil && exe != "" {
+			return filepath.Join(filepath.Dir(exe), "data")
+		}
+	}
+	if custom := getCustomDataDirPreference(); custom != "" {
+		return custom
 	}
 	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
 		return filepath.Join(cfgDir, "OpenNoFrp-windowsDesktop")
@@ -71,8 +102,9 @@ func OpenDesktopStore(baseDir string) (*DesktopStore, error) {
 		return nil, fmt.Errorf("create desktop store dir: %w", err)
 	}
 	s := &DesktopStore{
-		baseDir: baseDir,
-		path:    filepath.Join(baseDir, "desktop-state.json"),
+		baseDir:      baseDir,
+		path:         filepath.Join(baseDir, "desktop-state.json"),
+		hydrateCache: make(map[string]cachedHydration),
 		data: desktopStoreFile{
 			Preferences: DesktopPreferences{
 				Theme:         "system",
@@ -86,6 +118,20 @@ func OpenDesktopStore(baseDir string) (*DesktopStore, error) {
 	if raw, err := os.ReadFile(s.path); err == nil {
 		if err := json.Unmarshal(raw, &s.data); err != nil {
 			return nil, fmt.Errorf("decode desktop state %s: %w", s.path, err)
+		}
+		for i := range s.data.Profiles {
+			if tok := s.data.Profiles[i].PanelAPIToken; tok != "" {
+				if plain, decErr := winsec.UnprotectString(tok); decErr == nil {
+					s.data.Profiles[i].PanelAPIToken = plain
+				}
+			}
+		}
+		for i := range s.data.VPNLeases {
+			if tok := s.data.VPNLeases[i].Config.Token; tok != "" {
+				if plain, decErr := winsec.UnprotectString(tok); decErr == nil {
+					s.data.VPNLeases[i].Config.Token = plain
+				}
+			}
 		}
 	} else if !os.IsNotExist(err) {
 		return nil, err
@@ -108,8 +154,9 @@ func (s *DesktopStore) normalizeDefaultsLocked() {
 		defaultCfgPath := config.DefaultConfigPath()
 		defaultStateDir := config.DefaultStateDir()
 		// In non-elevated portable use on Unix or custom dirs where DefaultConfigPath
-		// isn't writable/present, keep a local fallback inside baseDir if default does not exist.
-		if _, err := os.Stat(defaultCfgPath); os.IsNotExist(err) {
+		// isn't writable/present, keep a local fallback inside baseDir if default does not exist
+		// or cannot be read due to permissions.
+		if _, err := os.Stat(defaultCfgPath); os.IsNotExist(err) || errors.Is(err, os.ErrPermission) {
 			defaultStateDir = filepath.Join(s.baseDir, "profiles", "default")
 			defaultCfgPath = filepath.Join(defaultStateDir, "client.toml")
 		}
@@ -126,7 +173,35 @@ func (s *DesktopStore) normalizeDefaultsLocked() {
 }
 
 func (s *DesktopStore) saveLocked() error {
-	raw, err := json.MarshalIndent(s.data, "", "  ")
+	snapshot := desktopStoreFile{
+		Preferences: s.data.Preferences,
+		Profiles:    make([]storedProfileMeta, len(s.data.Profiles)),
+		VPNLeases:   make([]storedVPNLease, len(s.data.VPNLeases)),
+	}
+	for i, p := range s.data.Profiles {
+		if p.PanelAPIToken != "" {
+			enc, err := winsec.ProtectString(p.PanelAPIToken)
+			if err != nil {
+				return fmt.Errorf("protect panel api token: %w", err)
+			}
+			p.PanelAPIToken = enc
+		}
+		snapshot.Profiles[i] = p
+	}
+	for i, l := range s.data.VPNLeases {
+		if l.Config.Token != "" {
+			enc, err := winsec.ProtectString(l.Config.Token)
+			if err != nil {
+				return fmt.Errorf("protect vpn lease token: %w", err)
+			}
+			l.Config.Token = enc
+		}
+		l.Config.Hosts = append([]string(nil), l.Config.Hosts...)
+		l.Bookmarks = append([]VPNPortBookmark(nil), l.Bookmarks...)
+		snapshot.VPNLeases[i] = l
+	}
+
+	raw, err := json.MarshalIndent(snapshot, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -147,11 +222,23 @@ func (s *DesktopStore) saveLocked() error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	_ = winsec.RestrictFile(tmpPath)
-	if err := os.Rename(tmpPath, s.path); err != nil {
-		return err
+	if err := winsec.RestrictFile(tmpPath); err != nil {
+		return fmt.Errorf("restrict temp desktop state: %w", err)
 	}
-	_ = winsec.RestrictFile(s.path)
+	var renameErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		renameErr = os.Rename(tmpPath, s.path)
+		if renameErr == nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if renameErr != nil {
+		return renameErr
+	}
+	if err := winsec.RestrictFile(s.path); err != nil {
+		return fmt.Errorf("restrict desktop state: %w", err)
+	}
 	return nil
 }
 
@@ -203,7 +290,7 @@ func (s *DesktopStore) ListProfiles() []Profile {
 
 	out := make([]Profile, 0, len(metas))
 	for _, m := range metas {
-		out = append(out, hydrateProfile(m))
+		out = append(out, s.hydrateProfile(m))
 	}
 	return out
 }
@@ -217,7 +304,7 @@ func (s *DesktopStore) ActiveProfile() (Profile, storedProfileMeta) {
 	}
 	meta := s.data.Profiles[idx]
 	s.mu.RUnlock()
-	return hydrateProfile(meta), meta
+	return s.hydrateProfile(meta), meta
 }
 
 // SetActiveProfile switches the active profile ID.
@@ -232,7 +319,7 @@ func (s *DesktopStore) SetActiveProfile(id string) (Profile, error) {
 	if err := s.saveLocked(); err != nil {
 		return Profile{}, err
 	}
-	return hydrateProfile(s.data.Profiles[idx]), nil
+	return s.hydrateProfile(s.data.Profiles[idx]), nil
 }
 
 // SaveProfile creates or updates a profile and writes its OpenNoFrp client.toml.
@@ -289,14 +376,17 @@ func (s *DesktopStore) SaveProfile(req ProfileUpdateRequest) (Profile, error) {
 	if meta.StateDir == "" && meta.ConfigPath != "" {
 		meta.StateDir = filepath.Dir(meta.ConfigPath)
 	}
-	if req.PanelURL != "" || req.PanelAPIToken != "" {
-		meta.PanelURL = strings.TrimSpace(req.PanelURL)
-	} else if idx >= 0 && req.PanelURL == "" {
-		// Explicit clear if user cleared panel URL
+	if req.ClearPanel {
 		meta.PanelURL = ""
-	}
-	if tok := strings.TrimSpace(req.PanelAPIToken); tok != "" {
-		meta.PanelAPIToken = tok
+		meta.PanelAPIToken = ""
+		meta.PanelAPIReadOnly = false
+	} else {
+		if u := strings.TrimSpace(req.PanelURL); u != "" {
+			meta.PanelURL = u
+		}
+		if tok := strings.TrimSpace(req.PanelAPIToken); tok != "" {
+			meta.PanelAPIToken = tok
+		}
 	}
 	if meta.PanelURL == "" {
 		meta.PanelAPIToken = ""
@@ -304,10 +394,18 @@ func (s *DesktopStore) SaveProfile(req ProfileUpdateRequest) (Profile, error) {
 	}
 
 	// Load existing client.toml so we preserve token/log.file when not overwritten.
-	existingCfg, _ := config.Load(meta.ConfigPath)
+	existingCfg, loadErr := config.Load(meta.ConfigPath)
+	if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
+		return Profile{}, fmt.Errorf("load existing client.toml: %w", loadErr)
+	}
 	cfg := &config.Config{}
 	if existingCfg != nil {
 		*cfg = *existingCfg
+		addrChanged := strings.TrimSpace(req.ServerAddr) != "" && !strings.EqualFold(strings.TrimSpace(existingCfg.Server.Addr), strings.TrimSpace(req.ServerAddr))
+		portChanged := req.ServerPort > 0 && req.ServerPort <= 65535 && existingCfg.Server.Port != req.ServerPort
+		if addrChanged || portChanged {
+			_ = os.Remove(config.ServerPinPath(meta.ConfigPath))
+		}
 	}
 	if addr := strings.TrimSpace(req.ServerAddr); addr != "" {
 		cfg.Server.Addr = addr
@@ -360,7 +458,8 @@ func (s *DesktopStore) SaveProfile(req ProfileUpdateRequest) (Profile, error) {
 	if err := s.saveLocked(); err != nil {
 		return Profile{}, err
 	}
-	return hydrateProfile(meta), nil
+	s.invalidateHydrateCache(meta.ConfigPath)
+	return s.hydrateProfile(meta), nil
 }
 
 // UpdatePanelReadOnly caches whether the active profile's API token is read-only.
@@ -507,7 +606,83 @@ func (s *DesktopStore) AddVPNBookmark(leaseID string, bm VPNPortBookmark) (VPNLe
 	return VPNLeaseEntry{}, fmt.Errorf("未找到临时 VPN 配置 %q", leaseID)
 }
 
-func hydrateProfile(m storedProfileMeta) Profile {
+// DeleteVPNBookmark removes a port bookmark matching port from a saved lease.
+func (s *DesktopStore) DeleteVPNBookmark(leaseID string, port int) error {
+	if port <= 0 || port > 65535 {
+		return errors.New("端口号必须为 1-65535")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, l := range s.data.VPNLeases {
+		if l.ID == leaseID {
+			filtered := make([]VPNPortBookmark, 0, len(l.Bookmarks))
+			removed := false
+			for _, bm := range l.Bookmarks {
+				if int(bm.Port) == port {
+					removed = true
+					continue
+				}
+				filtered = append(filtered, bm)
+			}
+			if !removed {
+				return fmt.Errorf("未找到端口 %d 的书签", port)
+			}
+			s.data.VPNLeases[i].Bookmarks = filtered
+			return s.saveLocked()
+		}
+	}
+	return fmt.Errorf("未找到临时 VPN 配置 %q", leaseID)
+}
+
+// FindStoredPanelToken looks up a stored Panel API token matching panelURL across saved profiles.
+func (s *DesktopStore) FindStoredPanelToken(panelURL string) string {
+	normTarget, err := normalizePanelURL(panelURL)
+	if err != nil {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if idx := s.findProfileLocked(s.data.Preferences.ActiveProfile); idx >= 0 {
+		m := s.data.Profiles[idx]
+		if m.PanelAPIToken != "" {
+			if normSaved, err := normalizePanelURL(m.PanelURL); err == nil && strings.EqualFold(normTarget, normSaved) {
+				return m.PanelAPIToken
+			}
+		}
+	}
+	for _, m := range s.data.Profiles {
+		if m.PanelAPIToken == "" {
+			continue
+		}
+		if normSaved, err := normalizePanelURL(m.PanelURL); err == nil && strings.EqualFold(normTarget, normSaved) {
+			return m.PanelAPIToken
+		}
+	}
+	return ""
+}
+
+func statMtime(path string) (bool, time.Time) {
+	if strings.TrimSpace(path) == "" {
+		return false, time.Time{}
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return false, time.Time{}
+	}
+	return true, info.ModTime()
+}
+
+func (s *DesktopStore) invalidateHydrateCache(configPath string) {
+	if s.hydrateCache == nil {
+		return
+	}
+	s.hydrateMu.Lock()
+	delete(s.hydrateCache, configPath)
+	s.hydrateMu.Unlock()
+}
+
+func (s *DesktopStore) hydrateProfile(m storedProfileMeta) Profile {
 	p := Profile{
 		ID:               m.ID,
 		Name:             m.Name,
@@ -522,6 +697,37 @@ func hydrateProfile(m storedProfileMeta) Profile {
 		HasPanelAPIToken: strings.TrimSpace(m.PanelAPIToken) != "",
 		PanelAPIReadOnly: m.PanelAPIReadOnly,
 	}
+
+	credPath := config.CredentialsPath(m.ConfigPath)
+	pinPath := config.ServerPinPath(m.ConfigPath)
+
+	cfgExists, cfgMtime := statMtime(m.ConfigPath)
+	credExists, credMtime := statMtime(credPath)
+	pinExists, pinMtime := statMtime(pinPath)
+
+	if s.hydrateCache != nil {
+		s.hydrateMu.Lock()
+		cached, ok := s.hydrateCache[m.ConfigPath]
+		s.hydrateMu.Unlock()
+		if ok &&
+			cached.cfgExists == cfgExists && cached.cfgMtime.Equal(cfgMtime) &&
+			cached.credExists == credExists && cached.credMtime.Equal(credMtime) &&
+			cached.pinExists == pinExists && cached.pinMtime.Equal(pinMtime) {
+			p.ServerAddr = cached.base.ServerAddr
+			p.ServerPort = cached.base.ServerPort
+			p.Fingerprint = cached.base.Fingerprint
+			p.HasToken = cached.base.HasToken
+			p.HasCredentials = cached.base.HasCredentials
+			p.ClientID = cached.base.ClientID
+			p.StrictSourceIP = cached.base.StrictSourceIP
+			p.HeartbeatSeconds = cached.base.HeartbeatSeconds
+			p.ReconnectMinSec = cached.base.ReconnectMinSec
+			p.ReconnectMaxSec = cached.base.ReconnectMaxSec
+			p.LogLevel = cached.base.LogLevel
+			return p
+		}
+	}
+
 	if cfg, err := config.Load(m.ConfigPath); err == nil {
 		p.ServerAddr = cfg.Server.Addr
 		p.ServerPort = cfg.Server.Port
@@ -533,7 +739,7 @@ func hydrateProfile(m storedProfileMeta) Profile {
 		p.ReconnectMaxSec = cfg.Server.ReconnectMaxSeconds
 		p.LogLevel = cfg.Log.Level
 	}
-	if creds, err := config.LoadCredentials(config.CredentialsPath(m.ConfigPath)); err == nil && creds != nil {
+	if creds, err := config.LoadCredentials(credPath); err == nil && creds != nil {
 		p.HasCredentials = true
 		p.ClientID = creds.ClientID
 		if p.Fingerprint == "" && creds.Fingerprint != "" {
@@ -541,9 +747,23 @@ func hydrateProfile(m storedProfileMeta) Profile {
 		}
 	}
 	if p.Fingerprint == "" {
-		if pin, err := config.LoadServerPin(config.ServerPinPath(m.ConfigPath)); err == nil && pin.Fingerprint != "" {
+		if pin, err := config.LoadServerPin(pinPath); err == nil && pin.Fingerprint != "" {
 			p.Fingerprint = pin.Fingerprint
 		}
+	}
+
+	if s.hydrateCache != nil {
+		s.hydrateMu.Lock()
+		s.hydrateCache[m.ConfigPath] = cachedHydration{
+			cfgExists:  cfgExists,
+			cfgMtime:   cfgMtime,
+			credExists: credExists,
+			credMtime:  credMtime,
+			pinExists:  pinExists,
+			pinMtime:   pinMtime,
+			base:       p,
+		}
+		s.hydrateMu.Unlock()
 	}
 	return p
 }

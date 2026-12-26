@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -5,13 +6,14 @@ import {
   CheckCircle2,
   Loader2,
   Play,
+  Plus,
   Power,
   RefreshCw,
   ShieldCheck,
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import type { OverviewStatus, RuleView, TrafficSample } from '../types';
+import type { OverviewStatus, RuleView } from '../types';
 import {
   formatBytes,
   formatLocalEndpoint,
@@ -21,17 +23,18 @@ import {
   healthMeta,
   tunnelStateMeta,
 } from '../lib/format';
+import { useTrafficSamples } from '../lib/liveStore';
 import { TrafficChart } from '../components/TrafficChart';
 
 interface OverviewPageProps {
   overview: OverviewStatus | null;
   rules: RuleView[];
-  trafficSamples: TrafficSample[];
   resolvedTheme: 'light' | 'dark';
   tunnelBusy: boolean;
   onStartTunnel: () => void;
   onStopTunnel: () => void;
   onReconnectTunnel: () => void;
+  onOpenOnboarding: () => void;
   onOpenRules: (filterIssueOnly?: boolean) => void;
   onInspectRule: (rule: RuleView) => void;
 }
@@ -39,15 +42,30 @@ interface OverviewPageProps {
 export function OverviewPage({
   overview,
   rules,
-  trafficSamples,
   resolvedTheme,
   tunnelBusy,
   onStartTunnel,
   onStopTunnel,
   onReconnectTunnel,
+  onOpenOnboarding,
   onOpenRules,
   onInspectRule,
 }: OverviewPageProps) {
+  const trafficSamples = useTrafficSamples();
+  const [liveUptime, setLiveUptime] = useState<number>(overview?.uptime_seconds ?? 0);
+
+  useEffect(() => {
+    setLiveUptime(overview?.uptime_seconds ?? 0);
+  }, [overview?.uptime_seconds, overview?.tunnel_state]);
+
+  useEffect(() => {
+    if (overview?.tunnel_state !== 'connected') return;
+    const id = window.setInterval(() => {
+      setLiveUptime((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [overview?.tunnel_state]);
+
   const meta = tunnelStateMeta(overview?.tunnel_state);
   const isRunning =
     overview?.tunnel_state === 'connected' ||
@@ -55,6 +73,7 @@ export function OverviewPage({
     overview?.tunnel_state === 'registering' ||
     overview?.tunnel_state === 'reconnecting' ||
     overview?.tunnel_state === 'tofu_pending';
+  const isConfigured = Boolean(overview?.server_address);
 
   const capabilities = overview?.capabilities ?? [];
   const hasUdpSpoof = capabilities.includes('udp_spoof');
@@ -63,13 +82,36 @@ export function OverviewPage({
     (r) => r.diagnostic?.health === 'warn' || r.diagnostic?.health === 'error',
   );
   const warningCount = overview?.source_ip_warnings ?? issueRules.length;
-  const sourceReady = overview?.source_ip_ready ?? rules.filter((r) => r.diagnostic?.health === 'ok').length;
-  const sourceTotal = overview?.source_ip_total ?? rules.filter((r) => r.preserve_source_ip).length;
+  const sourceReady =
+    overview?.source_ip_ready ?? rules.filter((r) => r.diagnostic?.health === 'ok').length;
+  const sourceTotal =
+    overview?.source_ip_total ?? rules.filter((r) => r.preserve_source_ip).length;
 
   const totalBytes = (overview?.total_bytes_in ?? 0) + (overview?.total_bytes_out ?? 0);
+  const extraIssueCount = Math.max(0, issueRules.length - 4);
 
   return (
     <div className="space-y-5 page-stack">
+      {/* Unconfigured Onboarding CTA Card */}
+      {!isConfigured && (
+        <div className="surface-card rounded-xl p-4 sm:p-5 card-pad border-[var(--primary)]/40 bg-[var(--primary)]/5 flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1 min-w-0">
+            <h2 className="text-sm font-semibold text-[var(--foreground)]">尚未接入节点</h2>
+            <p className="text-xs text-[var(--muted-foreground)] leading-relaxed">
+              粘贴注册命令或填写服务端地址与 Token，30 秒完成 TLS 指纹核对与本机穿透接入。
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenOnboarding}
+            className="inline-flex items-center gap-1.5 text-xs px-4 py-2 rounded-lg btn-primary font-medium cursor-pointer shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>接入节点</span>
+          </button>
+        </div>
+      )}
+
       {/* Hero Tunnel Control Card */}
       <div className="surface-card rounded-xl p-4 sm:p-5 card-pad space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-4">
@@ -87,9 +129,7 @@ export function OverviewPage({
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
-                <h1 className="text-base font-semibold tracking-tight">
-                  {meta.heroTitle}
-                </h1>
+                <h1 className="text-base font-semibold tracking-tight">{meta.heroTitle}</h1>
                 {overview?.server_version && (
                   <span className="mono text-[11px] pill-neutral px-2 py-0.5 rounded-md">
                     Server {overview.server_version}
@@ -105,7 +145,7 @@ export function OverviewPage({
                   overview?.client_id || overview?.active_profile_name || '未绑定档案',
                   overview?.server_address || '未配置服务端',
                   overview?.tunnel_state === 'connected'
-                    ? `已持续在线 ${formatUptime(overview.uptime_seconds)}`
+                    ? `已持续在线 ${formatUptime(liveUptime)}`
                     : null,
                   overview?.wintun_ip ? `Wintun ${overview.wintun_ip}` : null,
                 ]
@@ -118,7 +158,7 @@ export function OverviewPage({
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              disabled={tunnelBusy || !overview?.server_address}
+              disabled={tunnelBusy || !isConfigured}
               onClick={onReconnectTunnel}
               className="inline-flex items-center gap-1.5 text-xs px-3.5 py-2 rounded-lg btn-secondary font-medium cursor-pointer"
             >
@@ -127,7 +167,7 @@ export function OverviewPage({
             </button>
             <button
               type="button"
-              disabled={tunnelBusy}
+              disabled={tunnelBusy || (!isRunning && !isConfigured)}
               onClick={isRunning ? onStopTunnel : onStartTunnel}
               className={`inline-flex items-center gap-1.5 text-xs px-4 py-2 rounded-lg font-medium cursor-pointer ${
                 isRunning
@@ -162,9 +202,10 @@ export function OverviewPage({
 
       {/* 4 KPI Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5 section-gap">
-        <div
+        <button
+          type="button"
           onClick={() => onOpenRules(false)}
-          className="surface-card rounded-xl p-4 card-pad cursor-pointer hover:border-[var(--primary)]/50 transition-colors"
+          className="text-left w-full surface-card rounded-xl p-4 card-pad cursor-pointer hover:border-[var(--primary)]/50 transition-colors"
         >
           <div className="text-xs text-[var(--muted-foreground)]">生效规则</div>
           <div className="mt-2 flex items-baseline justify-between gap-2">
@@ -175,7 +216,7 @@ export function OverviewPage({
               服务端实时同步
             </span>
           </div>
-        </div>
+        </button>
 
         <div className="surface-card rounded-xl p-4 card-pad">
           <div className="text-xs text-[var(--muted-foreground)]">本机活跃连接</div>
@@ -209,12 +250,15 @@ export function OverviewPage({
           </div>
         </div>
 
-        <div
+        <button
+          type="button"
           onClick={() => onOpenRules(warningCount > 0)}
-          className={`surface-card rounded-xl p-4 card-pad cursor-pointer transition-colors ${
+          className={`text-left w-full surface-card rounded-xl p-4 card-pad cursor-pointer transition-colors ${
             warningCount > 0
               ? 'hover:border-[var(--warning)]'
-              : 'hover:border-[var(--success)]'
+              : sourceTotal > 0
+                ? 'hover:border-[var(--success)]'
+                : 'hover:border-[var(--primary)]/50'
           }`}
         >
           <div className="text-xs text-[var(--muted-foreground)]">源 IP 保留体检</div>
@@ -232,14 +276,22 @@ export function OverviewPage({
             </span>
             <span
               className={`text-[11px] font-medium inline-flex items-center gap-0.5 ${
-                warningCount > 0 ? 'text-[var(--warning)]' : 'text-[var(--success)]'
+                warningCount > 0
+                  ? 'text-[var(--warning)]'
+                  : sourceTotal > 0
+                    ? 'text-[var(--success)]'
+                    : 'text-[var(--muted-foreground)]'
               }`}
             >
-              {warningCount > 0 ? `${warningCount} 条需关注` : '全部健康'}
+              {warningCount > 0
+                ? `${warningCount} 条需关注`
+                : sourceTotal > 0
+                  ? '全部健康'
+                  : '暂无规则'}
               <ArrowRight className="w-3 h-3" />
             </span>
           </div>
-        </div>
+        </button>
       </div>
 
       {/* Live Throughput Chart + Node Capabilities & Wintun Panel */}
@@ -375,49 +427,62 @@ export function OverviewPage({
             </div>
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {issueRules.slice(0, 4).map((rule) => {
-              const diag = rule.diagnostic;
-              const hMeta = healthMeta(diag?.health);
-              const isError = diag?.health === 'error';
-              return (
-                <div
-                  key={rule.id}
-                  onClick={() => onInspectRule(rule)}
-                  className="rounded-lg border border-[var(--border)] p-3 row-hover cursor-pointer flex items-start justify-between gap-3"
+          <div className="space-y-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {issueRules.slice(0, 4).map((rule) => {
+                const diag = rule.diagnostic;
+                const hMeta = healthMeta(diag?.health);
+                const isError = diag?.health === 'error';
+                return (
+                  <button
+                    key={rule.id}
+                    type="button"
+                    onClick={() => onInspectRule(rule)}
+                    className="text-left w-full rounded-lg border border-[var(--border)] p-3 row-hover cursor-pointer flex items-start justify-between gap-3"
+                  >
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span
+                          className={`${hMeta.pillClass} text-[11px] px-2 py-0.5 rounded-full font-medium inline-flex items-center gap-1`}
+                        >
+                          {isError ? (
+                            <AlertCircle className="w-3 h-3" />
+                          ) : (
+                            <AlertTriangle className="w-3 h-3" />
+                          )}
+                          <span>{diag?.summary || hMeta.label}</span>
+                        </span>
+                        <span className="font-medium text-sm truncate">{rule.name}</span>
+                      </div>
+                      <div className="mono text-[11px] text-[var(--muted-foreground)]">
+                        {rule.protocol.toUpperCase()}{' '}
+                        {formatRemoteEndpoint(rule, overview?.server_address)} →{' '}
+                        {formatLocalEndpoint(rule)}
+                      </div>
+                      {diag?.reason && (
+                        <p className="text-xs text-[var(--muted-foreground)] line-clamp-2">
+                          {diag.reason}
+                        </p>
+                      )}
+                    </div>
+                    <span className="text-xs text-[var(--primary)] shrink-0 mt-0.5 font-medium">
+                      诊断 →
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            {extraIssueCount > 0 && (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => onOpenRules(true)}
+                  className="text-xs text-[var(--primary)] hover:underline cursor-pointer font-medium"
                 >
-                  <div className="space-y-1 min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span
-                        className={`${hMeta.pillClass} text-[11px] px-2 py-0.5 rounded-full font-medium inline-flex items-center gap-1`}
-                      >
-                        {isError ? (
-                          <AlertCircle className="w-3 h-3" />
-                        ) : (
-                          <AlertTriangle className="w-3 h-3" />
-                        )}
-                        <span>{diag?.summary || hMeta.label}</span>
-                      </span>
-                      <span className="font-medium text-sm truncate">
-                        {rule.name}
-                      </span>
-                    </div>
-                    <div className="mono text-[11px] text-[var(--muted-foreground)]">
-                      {rule.protocol.toUpperCase()} {formatRemoteEndpoint(rule)} →{' '}
-                      {formatLocalEndpoint(rule)}
-                    </div>
-                    {diag?.reason && (
-                      <p className="text-xs text-[var(--muted-foreground)] line-clamp-2">
-                        {diag.reason}
-                      </p>
-                    )}
-                  </div>
-                  <span className="text-xs text-[var(--primary)] shrink-0 mt-0.5 font-medium">
-                    诊断 →
-                  </span>
-                </div>
-              );
-            })}
+                  +{extraIssueCount} 条更多异常或警告规则 →
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>

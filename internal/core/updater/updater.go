@@ -21,10 +21,12 @@ import (
 )
 
 const (
-	GitHubRepo = "YearnstudioHorizon/OpenNoFrp"
+	GitHubRepo = "amnssb/OpenNoFrp-windowsDesktop"
 
 	WindowsClientServiceName = "OpenNoFrpClient"
 	WindowsServerServiceName = "OpenNoFrpServer"
+
+	mirrorPrefix = "https://mirror.yearnstudio.cn/"
 )
 
 // WindowsServiceName returns the standard Windows SCM service name for the
@@ -32,7 +34,7 @@ const (
 // Windows service.
 func WindowsServiceName(componentName string) string {
 	switch componentName {
-	case "opennofrp-client":
+	case "opennofrp-client", "opennofrp-desktop":
 		return WindowsClientServiceName
 	case "opennofrp-server":
 		return WindowsServerServiceName
@@ -214,8 +216,6 @@ func selfUpdate(ctx context.Context, componentName string, installed func(string
 	}
 	downloadURL := releaseURL + "/" + targetName
 
-	const mirrorPrefix = "https://mirror.yearnstudio.cn/"
-
 	execPath, err := executablePath()
 	if err != nil {
 		return err
@@ -297,7 +297,9 @@ func versionProbeTimeoutForOS(goos string) time.Duration {
 func probeVersion(ctx context.Context, binaryPath, componentName, expectedTag string) error {
 	probeCtx, cancelProbe := context.WithTimeout(ctx, versionProbeTimeoutForOS(runtime.GOOS))
 	defer cancelProbe()
-	out, err := exec.CommandContext(probeCtx, binaryPath, "version").Output()
+	cmd := exec.CommandContext(probeCtx, binaryPath, "version")
+	hideWindow(cmd)
+	out, err := cmd.Output()
 	if err != nil || !strings.HasPrefix(string(out), componentName+" "+expectedTag+" (") {
 		return fmt.Errorf("verified binary failed executable version check")
 	}
@@ -309,7 +311,11 @@ var (
 	mirrorDownloadTimeout = 180 * time.Second
 )
 
-func downloadAssetToFile(ctx context.Context, tmpFile *os.File, downloadURL, mirrorPrefix string) error {
+func downloadAssetToFile(ctx context.Context, tmpFile *os.File, downloadURL, mirror string) error {
+	return downloadFileWithMirrorFallback(ctx, tmpFile, downloadURL, mirror, directDownloadTimeout, mirrorDownloadTimeout, maxAssetSize)
+}
+
+func downloadFileWithMirrorFallback(ctx context.Context, tmpFile *os.File, downloadURL, mirror string, directTimeout, mirrorTimeout time.Duration, maxSize int64) error {
 	downloadToFile := func(targetURL string, timeout time.Duration) error {
 		if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
 			return err
@@ -317,18 +323,19 @@ func downloadAssetToFile(ctx context.Context, tmpFile *os.File, downloadURL, mir
 		if err := tmpFile.Truncate(0); err != nil {
 			return err
 		}
-		return downloadBounded(ctx, tmpFile, targetURL, timeout, maxAssetSize)
+		return downloadBounded(ctx, tmpFile, targetURL, timeout, maxSize)
 	}
 
-	downErr := downloadToFile(downloadURL, directDownloadTimeout)
-	if downErr != nil {
-		mirrorURL := mirrorPrefix + downloadURL
+	downErr := downloadToFile(downloadURL, directTimeout)
+	if downErr != nil && mirror != "" {
+		mirrorURL := mirror + downloadURL
 		fmt.Printf("[OpenNoFrp] 直连 GitHub 下载失败或超时（%v），正在自动切换至国内加速镜像: %s ...\n", downErr, mirrorURL)
-		if mErr := downloadToFile(mirrorURL, mirrorDownloadTimeout); mErr != nil {
+		if mErr := downloadToFile(mirrorURL, mirrorTimeout); mErr != nil {
 			return fmt.Errorf("写入临时升级文件失败 (GitHub 直连: %v; 加速镜像: %w)", downErr, mErr)
 		}
+		return nil
 	}
-	return nil
+	return downErr
 }
 
 func downloadBounded(ctx context.Context, dst io.Writer, rawURL string, timeout time.Duration, maxSize int64) error {

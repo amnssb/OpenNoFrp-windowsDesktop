@@ -8,16 +8,57 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"opennofrp-windowsdesktop/internal/core/config"
 	"opennofrp-windowsdesktop/internal/core/tempvpn"
 	"opennofrp-windowsdesktop/internal/core/version"
+	"opennofrp-windowsdesktop/internal/core/winsec"
 	"opennofrp-windowsdesktop/internal/platform"
 )
+
+type ipcConnCtxKey struct{}
+
+// WithIPCConnContext attaches the underlying net.Conn to the HTTP request context
+// so NewLocalIPCServerWithOptions can verify the peer process identity.
+func WithIPCConnContext(ctx context.Context, conn net.Conn) context.Context {
+	return context.WithValue(ctx, ipcConnCtxKey{}, conn)
+}
+
+// LocalIPCServerOptions configures path confinement and peer process checks on the daemon IPC server.
+type LocalIPCServerOptions struct {
+	AllowedStateDir   string
+	AllowedConfigPath string
+	RequirePeerCheck  bool
+}
+
+// IPCActiveProfileResponse describes the daemon's currently active profile metadata.
+type IPCActiveProfileResponse struct {
+	ProfileID      string `json:"profile_id"`
+	ProfileName    string `json:"profile_name"`
+	ConfigPath     string `json:"config_path"`
+	ServerAddr     string `json:"server_addr"`
+	ServerPort     int    `json:"server_port"`
+	ClientID       string `json:"client_id"`
+	HasCredentials bool   `json:"has_credentials"`
+	HasServerPin   bool   `json:"has_server_pin"`
+	Fingerprint    string `json:"fingerprint"`
+}
+
+type daemonActiveProfileFile struct {
+	ProfileID   string `json:"profile_id"`
+	ProfileName string `json:"profile_name"`
+	ConfigPath  string `json:"config_path"`
+}
+
+var validIPCProfileIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
 // IPCHealthResponse is returned by GET /local/v1/health on the local daemon IPC server.
 type IPCHealthResponse struct {
@@ -28,8 +69,11 @@ type IPCHealthResponse struct {
 }
 
 type ipcStartTunnelRequest struct {
-	ConfigPath string `json:"config_path"`
-	StateDir   string `json:"state_dir"`
+	ConfigPath  string `json:"config_path"`
+	StateDir    string `json:"state_dir"`
+	ProfileID   string `json:"profile_id,omitempty"`
+	ProfileName string `json:"profile_name,omitempty"`
+	ConfigTOML  string `json:"config_toml,omitempty"`
 }
 
 type ipcTofuRequest struct {
@@ -58,9 +102,17 @@ type ipcOKResponse struct {
 // NewLocalIPCServer builds the HTTP handler exposed over the local Named Pipe (Windows)
 // or 0600 Unix domain socket (non-Windows) by the privileged daemon.
 func NewLocalIPCServer(engine *Engine, svcMgr platform.ServiceManager) http.Handler {
+	return NewLocalIPCServerWithOptions(engine, svcMgr, LocalIPCServerOptions{})
+}
+
+// NewLocalIPCServerWithOptions builds the daemon IPC handler with optional peer process
+// verification and strict directory confinement.
+func NewLocalIPCServerWithOptions(engine *Engine, svcMgr platform.ServiceManager, opts LocalIPCServerOptions) http.Handler {
 	if svcMgr == nil {
 		svcMgr = platform.NewServiceManager()
 	}
+	allowedStateDir := strings.TrimSpace(opts.AllowedStateDir)
+	allowedCfgPath := strings.TrimSpace(opts.AllowedConfigPath)
 
 	mux := http.NewServeMux()
 
@@ -113,11 +165,74 @@ func NewLocalIPCServer(engine *Engine, svcMgr platform.ServiceManager) http.Hand
 			writeIPCError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if err := engine.StartTunnel(req.ConfigPath, req.StateDir); err != nil {
-			writeIPCError(w, http.StatusBadRequest, err.Error())
+
+		cfgPath := strings.TrimSpace(req.ConfigPath)
+		stateDir := strings.TrimSpace(req.StateDir)
+		profileID := strings.TrimSpace(req.ProfileID)
+
+		if allowedStateDir != "" {
+			if profileID != "" && strings.TrimSpace(req.ConfigTOML) != "" {
+				if !validIPCProfileIDRe.MatchString(profileID) {
+					writeIPCError(w, http.StatusBadRequest, "invalid profile_id")
+					return
+				}
+				profDir := filepath.Join(allowedStateDir, "profiles", profileID)
+				ok, err := winsec.IsPathWithinDir(profDir, allowedStateDir)
+				if err != nil || !ok {
+					writeIPCError(w, http.StatusForbidden, "access denied: profile directory outside allowed state dir")
+					return
+				}
+				if err := winsec.EnsurePrivateDir(profDir); err != nil {
+					writeIPCError(w, http.StatusInternalServerError, "failed to prepare profile directory")
+					return
+				}
+				cfgPath = filepath.Join(profDir, "client.toml")
+				if err := writePrivateFileAtomic(cfgPath, []byte(req.ConfigTOML)); err != nil {
+					writeIPCError(w, http.StatusInternalServerError, "failed to persist profile configuration")
+					return
+				}
+				activeMeta, _ := json.MarshalIndent(daemonActiveProfileFile{
+					ProfileID:   profileID,
+					ProfileName: strings.TrimSpace(req.ProfileName),
+					ConfigPath:  cfgPath,
+				}, "", "  ")
+				_ = writePrivateFileAtomic(filepath.Join(allowedStateDir, "active-profile.json"), activeMeta)
+				stateDir = allowedStateDir
+			} else {
+				if cfgPath == "" {
+					writeIPCError(w, http.StatusBadRequest, "config_path is required")
+					return
+				}
+				if !isAllowedIPCConfigPath(cfgPath, allowedStateDir, allowedCfgPath) {
+					writeIPCError(w, http.StatusForbidden, "access denied: config path outside allowed directory")
+					return
+				}
+				if stateDir == "" {
+					stateDir = allowedStateDir
+				} else {
+					ok, err := winsec.IsPathWithinDir(stateDir, allowedStateDir)
+					if err != nil || !ok {
+						writeIPCError(w, http.StatusForbidden, "access denied: state directory outside allowed directory")
+						return
+					}
+				}
+			}
+		}
+
+		if err := engine.StartTunnel(cfgPath, stateDir); err != nil {
+			writeIPCError(w, http.StatusBadRequest, sanitizeIPCError(err, allowedStateDir, allowedCfgPath))
 			return
 		}
 		writeIPCJSON(w, http.StatusOK, ipcOKResponse{OK: true})
+	})
+
+	mux.HandleFunc("/local/v1/profile/active", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeIPCError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		resp := buildActiveProfileResponse(engine, allowedStateDir, allowedCfgPath)
+		writeIPCJSON(w, http.StatusOK, resp)
 	})
 
 	mux.HandleFunc("/local/v1/tunnel/stop", func(w http.ResponseWriter, r *http.Request) {
@@ -179,8 +294,12 @@ func NewLocalIPCServer(engine *Engine, svcMgr platform.ServiceManager) http.Hand
 			writeIPCError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if err := engine.ConnectVPN(req.LeaseID, req.Config, req.Verbose); err != nil {
+		if err := validateVPNConfigStrings(req.Config); err != nil {
 			writeIPCError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := engine.ConnectVPN(req.LeaseID, req.Config, req.Verbose); err != nil {
+			writeIPCError(w, http.StatusBadRequest, sanitizeIPCError(err, allowedStateDir, allowedCfgPath))
 			return
 		}
 		writeIPCJSON(w, http.StatusOK, engine.GetVPNStatus(nil))
@@ -261,11 +380,22 @@ func NewLocalIPCServer(engine *Engine, svcMgr platform.ServiceManager) http.Hand
 		if opts.ServiceName == "" {
 			opts.ServiceName = engine.serviceName
 		}
-		if opts.ConfigPath == "" {
-			opts.ConfigPath = cfgPath
-		}
-		if opts.StateDir == "" {
-			opts.StateDir = stateDir
+		if allowedStateDir != "" {
+			opts.StateDir = allowedStateDir
+			if opts.ConfigPath == "" || !isAllowedIPCConfigPath(opts.ConfigPath, allowedStateDir, allowedCfgPath) {
+				if cfgPath != "" {
+					opts.ConfigPath = cfgPath
+				} else {
+					opts.ConfigPath = allowedCfgPath
+				}
+			}
+		} else {
+			if opts.ConfigPath == "" {
+				opts.ConfigPath = cfgPath
+			}
+			if opts.StateDir == "" {
+				opts.StateDir = stateDir
+			}
 		}
 		if opts.ServerAddr == "" {
 			opts.ServerAddr = host
@@ -335,7 +465,154 @@ func NewLocalIPCServer(engine *Engine, svcMgr platform.ServiceManager) http.Hand
 		}
 	})
 
-	return mux
+	if !opts.RequirePeerCheck {
+		return mux
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, _ := r.Context().Value(ipcConnCtxKey{}).(net.Conn)
+		pid, exePath, err := platform.PeerProcessInfo(conn)
+		if err != nil {
+			writeIPCError(w, http.StatusForbidden, "access denied: peer verification failed")
+			return
+		}
+		if pid != uint32(os.Getpid()) {
+			base := strings.ToLower(filepath.Base(strings.TrimSpace(exePath)))
+			if base != "opennofrp-desktop.exe" && base != "opennofrp-desktop" {
+				writeIPCError(w, http.StatusForbidden, "access denied: unauthorized peer process")
+				return
+			}
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func isAllowedIPCConfigPath(cfgPath, allowedStateDir, allowedCfgPath string) bool {
+	if allowedCfgPath != "" && strings.EqualFold(filepath.Clean(cfgPath), filepath.Clean(allowedCfgPath)) {
+		return true
+	}
+	if allowedStateDir != "" {
+		ok, err := winsec.IsPathWithinDir(cfgPath, allowedStateDir)
+		return err == nil && ok
+	}
+	return true
+}
+
+func writePrivateFileAtomic(targetPath string, data []byte) error {
+	dir := filepath.Dir(targetPath)
+	tmp, err := os.CreateTemp(dir, ".ipc-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := winsec.RestrictFile(tmpPath); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return err
+	}
+	return winsec.RestrictFile(targetPath)
+}
+
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func validateVPNConfigStrings(cfg tempvpn.Config) error {
+	if hasControlChars(cfg.Server) || hasControlChars(cfg.Fingerprint) || hasControlChars(cfg.Token) {
+		return errors.New("invalid VPN config: control characters are not allowed")
+	}
+	for _, h := range cfg.Hosts {
+		if hasControlChars(h) {
+			return errors.New("invalid VPN host alias: control characters are not allowed")
+		}
+	}
+	return nil
+}
+
+func sanitizeIPCError(err error, allowedStateDir, allowedCfgPath string) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	for _, secretPath := range []string{allowedStateDir, allowedCfgPath} {
+		if secretPath != "" {
+			msg = strings.ReplaceAll(msg, secretPath, "<daemon-dir>")
+		}
+	}
+	if strings.Contains(msg, "加载配置文件失败") {
+		return "加载配置文件失败，请检查配置格式或权限"
+	}
+	return msg
+}
+
+func buildActiveProfileResponse(engine *Engine, allowedStateDir, allowedCfgPath string) IPCActiveProfileResponse {
+	var resp IPCActiveProfileResponse
+	if allowedStateDir != "" {
+		activePath := filepath.Join(allowedStateDir, "active-profile.json")
+		if raw, err := os.ReadFile(activePath); err == nil {
+			var meta daemonActiveProfileFile
+			if json.Unmarshal(raw, &meta) == nil {
+				resp.ProfileID = meta.ProfileID
+				resp.ProfileName = meta.ProfileName
+				if meta.ConfigPath != "" && isAllowedIPCConfigPath(meta.ConfigPath, allowedStateDir, allowedCfgPath) {
+					resp.ConfigPath = meta.ConfigPath
+				}
+			}
+		}
+	}
+	if resp.ConfigPath == "" {
+		cfgPath, _ := engine.CurrentPaths()
+		resp.ConfigPath = cfgPath
+	}
+	if resp.ConfigPath == "" {
+		resp.ConfigPath = allowedCfgPath
+	}
+	if resp.ConfigPath != "" {
+		if cfg, err := config.Load(resp.ConfigPath); err == nil {
+			resp.ServerAddr = cfg.Server.Addr
+			resp.ServerPort = cfg.Server.Port
+			resp.Fingerprint = cfg.Server.Fingerprint
+		}
+		if creds, err := config.LoadCredentials(config.CredentialsPath(resp.ConfigPath)); err == nil && creds != nil {
+			resp.HasCredentials = true
+			resp.ClientID = creds.ClientID
+			if resp.Fingerprint == "" {
+				resp.Fingerprint = creds.Fingerprint
+			}
+		}
+		if pin, err := config.LoadServerPin(config.ServerPinPath(resp.ConfigPath)); err == nil && pin.Fingerprint != "" {
+			resp.HasServerPin = true
+			if resp.Fingerprint == "" {
+				resp.Fingerprint = pin.Fingerprint
+			}
+		}
+	}
+	if resp.ServerAddr == "" {
+		host, port, fp := engine.CurrentTarget()
+		resp.ServerAddr = host
+		resp.ServerPort = port
+		if resp.Fingerprint == "" {
+			resp.Fingerprint = fp
+		}
+	}
+	return resp
 }
 
 func decodeIPCBody(body io.Reader, dst any) error {
@@ -377,7 +654,7 @@ type LocalIPCProxy struct {
 func NewLocalIPCProxy(addr string) *LocalIPCProxy {
 	return &LocalIPCProxy{
 		addr:         addr,
-		client:       platform.NewLocalHTTPClient(addr, 8*time.Second),
+		client:       platform.NewLocalHTTPClient(addr, 0),
 		streamClient: platform.NewLocalStreamHTTPClient(addr),
 	}
 }
@@ -465,6 +742,24 @@ func (p *LocalIPCProxy) StartTunnel(ctx context.Context, configPath, stateDir st
 		ConfigPath: configPath,
 		StateDir:   stateDir,
 	}, nil)
+}
+
+// StartProfileTunnel syncs a profile's TOML configuration into the daemon's state dir and starts it.
+func (p *LocalIPCProxy) StartProfileTunnel(ctx context.Context, profileID, profileName, configTOML string) error {
+	return p.doJSON(ctx, http.MethodPost, "/local/v1/tunnel/start", ipcStartTunnelRequest{
+		ProfileID:   profileID,
+		ProfileName: profileName,
+		ConfigTOML:  configTOML,
+	}, nil)
+}
+
+// GetActiveProfile fetches the daemon's hydrated active profile metadata.
+func (p *LocalIPCProxy) GetActiveProfile(ctx context.Context) (IPCActiveProfileResponse, error) {
+	var resp IPCActiveProfileResponse
+	if err := p.doJSON(ctx, http.MethodGet, "/local/v1/profile/active", nil, &resp); err != nil {
+		return IPCActiveProfileResponse{}, err
+	}
+	return resp, nil
 }
 
 // StopTunnel instructs the daemon to stop the tunnel.

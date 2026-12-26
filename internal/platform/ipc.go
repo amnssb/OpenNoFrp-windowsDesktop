@@ -13,8 +13,8 @@ const (
 	DefaultIPCName = "opennofrp-desktop-v1"
 
 	// LocalIPCSecurityDescriptor restricts the Windows Named Pipe to LocalSystem (SY),
-	// Builtin Administrators (BA), and Interactive Users (IU) with protected DACL.
-	LocalIPCSecurityDescriptor = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)"
+	// Builtin Administrators (BA), and Interactive Users (IU, read/write only) with protected DACL.
+	LocalIPCSecurityDescriptor = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
 
 	// LocalIPCHost is the virtual HTTP host header used when speaking HTTP over local IPC.
 	LocalIPCHost = "opennofrp.local"

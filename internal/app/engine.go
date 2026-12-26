@@ -43,6 +43,7 @@ type EngineOptions struct {
 	LogFile     string
 	AlsoStdout  bool
 	ServiceName string
+	DefaultMode RuntimeMode
 	SvcMgr      platform.ServiceManager
 	UpdateFn    func(context.Context) (updater.Result, error)
 	RestartFn   func() error
@@ -54,6 +55,7 @@ type EngineOptions struct {
 type Engine struct {
 	svcMgr      platform.ServiceManager
 	serviceName string
+	defaultMode RuntimeMode
 	elevated    bool
 	updateFn    func(context.Context) (updater.Result, error)
 	restartFn   func() error
@@ -64,6 +66,7 @@ type Engine struct {
 	logger    *slog.Logger
 	logUnsub  func()
 
+	lifecycleMu    sync.Mutex
 	mu             sync.RWMutex
 	tunnelCancel   context.CancelFunc
 	tunnelDone     chan struct{}
@@ -100,6 +103,15 @@ type Engine struct {
 	cachedSockets   []platform.SocketInfo
 	cachedSocketsAt time.Time
 
+	svcCacheMu      sync.Mutex
+	cachedSvcStatus platform.ServiceStatus
+	cachedSvcAt     time.Time
+
+	statusEmitMu   sync.Mutex
+	lastStatusEmit time.Time
+	statusTimer    *time.Timer
+
+	vpnLifecycleMu  sync.Mutex
 	vpnMu           sync.Mutex
 	vpnCancel       context.CancelFunc
 	vpnDone         chan struct{}
@@ -112,6 +124,9 @@ type Engine struct {
 	vpnVerbose      bool
 	vpnLastError    string
 	vpnVerboseLines []string
+
+	vpnEmitMu   sync.Mutex
+	lastVPNEmit time.Time
 
 	subMu     sync.RWMutex
 	nextSubID uint64
@@ -133,6 +148,11 @@ func NewEngine(opts EngineOptions) *Engine {
 		svcName = platform.DefaultServiceName
 	}
 
+	defaultMode := opts.DefaultMode
+	if defaultMode == "" {
+		defaultMode = RuntimeModePortable
+	}
+
 	ring := logutil.NewRingBuffer(engineLogRingCapacity)
 	levelVar := &slog.LevelVar{}
 	levelVar.Set(logutil.ParseLevel(opts.LogLevel))
@@ -141,24 +161,20 @@ func NewEngine(opts EngineOptions) *Engine {
 		nextHandler slog.Handler
 		closer      io.Closer
 	)
-	if strings.TrimSpace(opts.LogFile) != "" {
-		fileLogger, c, err := logutil.NewLogger(opts.LogLevel, opts.LogFile, opts.AlsoStdout)
+	if strings.TrimSpace(opts.LogFile) != "" || opts.AlsoStdout {
+		fileLogger, c, err := logutil.NewLoggerWithOptions(logutil.Options{
+			Level:      opts.LogLevel,
+			Leveler:    levelVar,
+			FilePath:   opts.LogFile,
+			AlsoStdout: opts.AlsoStdout,
+		})
 		if err == nil {
 			nextHandler = fileLogger.Handler()
 			closer = c
 		}
 	}
 	if nextHandler == nil {
-		var dst io.Writer = io.Discard
-		if opts.AlsoStdout {
-			dst = io.Discard
-			if baseLogger, _, err := logutil.NewLogger(opts.LogLevel, "", true); err == nil {
-				nextHandler = baseLogger.Handler()
-			}
-		}
-		if nextHandler == nil {
-			nextHandler = slog.NewTextHandler(dst, &slog.HandlerOptions{Level: levelVar})
-		}
+		nextHandler = slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: levelVar})
 	}
 
 	logger := slog.New(logutil.NewRingHandler(ring, "engine", nextHandler))
@@ -166,6 +182,7 @@ func NewEngine(opts EngineOptions) *Engine {
 	e := &Engine{
 		svcMgr:         svcMgr,
 		serviceName:    svcName,
+		defaultMode:    defaultMode,
 		elevated:       svcMgr.IsElevated(),
 		updateFn:       opts.UpdateFn,
 		restartFn:      opts.RestartFn,
@@ -343,6 +360,12 @@ func (e *Engine) trafficTickerLoop() {
 
 // StartTunnel loads configPath and starts the OpenNoFrp control tunnel and reconciler.
 func (e *Engine) StartTunnel(configPath, stateDir string) error {
+	e.lifecycleMu.Lock()
+	defer e.lifecycleMu.Unlock()
+	return e.startTunnelLocked(configPath, stateDir)
+}
+
+func (e *Engine) startTunnelLocked(configPath, stateDir string) error {
 	if e.closed.Load() {
 		return errors.New("引擎已关闭")
 	}
@@ -364,8 +387,26 @@ func (e *Engine) StartTunnel(configPath, stateDir string) error {
 		return fmt.Errorf("初始化状态目录失败: %w", err)
 	}
 
+	e.mu.RLock()
+	prevConfigPath := e.configPath
+	e.mu.RUnlock()
+
 	// Stop any previous tunnel cleanly before creating the new reconciler/client.
-	_ = e.StopTunnel()
+	if err := e.stopTunnelLocked(); err != nil {
+		return err
+	}
+
+	if prevConfigPath != "" && !strings.EqualFold(filepath.Clean(prevConfigPath), filepath.Clean(configPath)) {
+		e.totalIn.Store(0)
+		e.totalOut.Store(0)
+		e.trafficMu.Lock()
+		e.lastTotalIn = 0
+		e.lastTotalOut = 0
+		e.rateInBps = 0
+		e.rateOutBps = 0
+		e.trafficHistory = e.trafficHistory[:0]
+		e.trafficMu.Unlock()
+	}
 
 	if e.logLevel != nil {
 		e.logLevel.Set(logutil.ParseLevel(cfg.Log.Level))
@@ -472,7 +513,9 @@ func (e *Engine) StartTunnel(configPath, stateDir string) error {
 			e.mu.Unlock()
 			e.emitStatusSnapshot()
 		},
-		OnTofuConfirm: e.handleTofuConfirm,
+		OnTofuConfirm: func(ctx context.Context, addr, fingerprint string) (bool, error) {
+			return e.handleTofuConfirmForRun(ctx, done, addr, fingerprint)
+		},
 	}
 
 	e.mu.Lock()
@@ -510,18 +553,17 @@ func (e *Engine) StartTunnel(configPath, stateDir string) error {
 
 // StopTunnel stops the running control tunnel and releases Wintun/firewall resources.
 func (e *Engine) StopTunnel() error {
-	e.mu.Lock()
+	e.lifecycleMu.Lock()
+	defer e.lifecycleMu.Unlock()
+	return e.stopTunnelLocked()
+}
+
+func (e *Engine) stopTunnelLocked() error {
+	e.mu.RLock()
 	cancel := e.tunnelCancel
 	done := e.tunnelDone
 	rec := e.reconciler
-	e.tunnelCancel = nil
-	e.tunnelDone = nil
-	e.client = nil
-	e.tunnelState = TunnelStateStopped
-	e.stateMessage = ""
-	e.connectedAt = 0
-	e.rttMs = 0
-	e.mu.Unlock()
+	e.mu.RUnlock()
 
 	// Unblock any pending TOFU dialog cleanly.
 	e.cancelPendingTofu()
@@ -532,19 +574,27 @@ func (e *Engine) StopTunnel() error {
 	if done != nil {
 		select {
 		case <-done:
-		case <-time.After(5 * time.Second):
+		case <-time.After(8 * time.Second):
 			if rec != nil {
 				_ = rec.Close()
 			}
+			return errors.New("停止隧道超时（8s），底层连接尚未完全退出")
 		}
 	} else if rec != nil {
 		_ = rec.Close()
 	}
 
 	e.mu.Lock()
+	e.tunnelCancel = nil
+	e.tunnelDone = nil
+	e.client = nil
 	if e.reconciler == rec {
 		e.reconciler = nil
 	}
+	e.tunnelState = TunnelStateStopped
+	e.stateMessage = ""
+	e.connectedAt = 0
+	e.rttMs = 0
 	e.mu.Unlock()
 
 	e.emitStatusSnapshot()
@@ -554,14 +604,20 @@ func (e *Engine) StopTunnel() error {
 
 // ReconnectTunnel restarts the control tunnel using its current config and state directory.
 func (e *Engine) ReconnectTunnel() error {
+	e.lifecycleMu.Lock()
+	defer e.lifecycleMu.Unlock()
 	cfgPath, stateDir := e.CurrentPaths()
 	if cfgPath == "" {
 		return errors.New("当前尚未配置要重连的节点配置文件")
 	}
-	return e.StartTunnel(cfgPath, stateDir)
+	return e.startTunnelLocked(cfgPath, stateDir)
 }
 
 func (e *Engine) handleTofuConfirm(ctx context.Context, addr, fingerprint string) (bool, error) {
+	return e.handleTofuConfirmForRun(ctx, nil, addr, fingerprint)
+}
+
+func (e *Engine) handleTofuConfirmForRun(ctx context.Context, done chan struct{}, addr, fingerprint string) (bool, error) {
 	ch := make(chan bool, 1)
 	challenge := &TofuChallenge{
 		Address:     addr,
@@ -575,8 +631,10 @@ func (e *Engine) handleTofuConfirm(ctx context.Context, addr, fingerprint string
 	e.tofuMu.Unlock()
 
 	e.mu.Lock()
-	e.tunnelState = TunnelStateTofuPending
-	e.stateMessage = fingerprint
+	if done == nil || e.tunnelDone == done {
+		e.tunnelState = TunnelStateTofuPending
+		e.stateMessage = fingerprint
+	}
 	e.mu.Unlock()
 
 	e.logger.Warn("awaiting interactive TOFU server certificate confirmation", "addr", addr, "fingerprint", fingerprint)
@@ -656,6 +714,9 @@ func (e *Engine) cancelPendingTofu() {
 
 // ConnectVPN starts a live Temporary VPN session using internal/core/vpnclient.
 func (e *Engine) ConnectVPN(leaseID string, cfg tempvpn.Config, verbose bool) error {
+	e.vpnLifecycleMu.Lock()
+	defer e.vpnLifecycleMu.Unlock()
+
 	if e.closed.Load() {
 		return errors.New("引擎已关闭")
 	}
@@ -665,7 +726,9 @@ func (e *Engine) ConnectVPN(leaseID string, cfg tempvpn.Config, verbose bool) er
 	}
 
 	// Disconnect any active VPN session first.
-	_ = e.DisconnectVPN()
+	if err := e.disconnectVPNLocked(); err != nil {
+		return err
+	}
 
 	vpnCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -720,7 +783,7 @@ func (e *Engine) ConnectVPN(leaseID string, cfg tempvpn.Config, verbose bool) er
 			OnLog: func(line string) {
 				e.appendVPNLog(done, line)
 				e.logRing.Add("INFO", "vpn", line)
-				e.emitVPNStatus()
+				e.emitVPNStatusThrottled()
 			},
 			OnDisconnected: func(discErr error) {
 				e.vpnMu.Lock()
@@ -762,15 +825,15 @@ func (e *Engine) ConnectVPN(leaseID string, cfg tempvpn.Config, verbose bool) er
 
 // DisconnectVPN cleanly terminates the active Temporary VPN session (cleaning Wintun & hosts).
 func (e *Engine) DisconnectVPN() error {
+	e.vpnLifecycleMu.Lock()
+	defer e.vpnLifecycleMu.Unlock()
+	return e.disconnectVPNLocked()
+}
+
+func (e *Engine) disconnectVPNLocked() error {
 	e.vpnMu.Lock()
 	cancel := e.vpnCancel
 	done := e.vpnDone
-	e.vpnCancel = nil
-	e.vpnDone = nil
-	e.vpnConnecting = false
-	e.vpnConnected = false
-	e.vpnVirtualIP = ""
-	e.vpnActiveHosts = nil
 	e.vpnMu.Unlock()
 
 	if cancel != nil {
@@ -779,9 +842,20 @@ func (e *Engine) DisconnectVPN() error {
 	if done != nil {
 		select {
 		case <-done:
-		case <-time.After(5 * time.Second):
+		case <-time.After(8 * time.Second):
+			return errors.New("断开临时 VPN 超时（8s），虚拟网卡尚未完全释放")
 		}
 	}
+
+	e.vpnMu.Lock()
+	e.vpnCancel = nil
+	e.vpnDone = nil
+	e.vpnConnecting = false
+	e.vpnConnected = false
+	e.vpnVirtualIP = ""
+	e.vpnActiveHosts = nil
+	e.vpnMu.Unlock()
+
 	e.emitVPNStatus()
 	return nil
 }
@@ -836,6 +910,20 @@ func (e *Engine) GetVPNStatus(leases []VPNLeaseEntry) VPNStatus {
 }
 
 func (e *Engine) emitVPNStatus() {
+	e.vpnEmitMu.Lock()
+	e.lastVPNEmit = time.Now()
+	e.vpnEmitMu.Unlock()
+	e.Broadcast("vpn", e.GetVPNStatus(nil))
+}
+
+func (e *Engine) emitVPNStatusThrottled() {
+	e.vpnEmitMu.Lock()
+	if time.Since(e.lastVPNEmit) < time.Second {
+		e.vpnEmitMu.Unlock()
+		return
+	}
+	e.lastVPNEmit = time.Now()
+	e.vpnEmitMu.Unlock()
 	e.Broadcast("vpn", e.GetVPNStatus(nil))
 }
 
@@ -1089,9 +1177,67 @@ func (e *Engine) OverviewStatus(svc platform.ServiceStatus, activeProfile Profil
 	}
 }
 
-func (e *Engine) emitStatusSnapshot() {
+// InvalidateServiceCache clears the cached service status so the next snapshot re-queries SCM.
+func (e *Engine) InvalidateServiceCache() {
+	e.svcCacheMu.Lock()
+	e.cachedSvcAt = time.Time{}
+	e.svcCacheMu.Unlock()
+}
+
+func (e *Engine) getCachedServiceStatus() platform.ServiceStatus {
+	e.svcCacheMu.Lock()
+	if !e.cachedSvcAt.IsZero() && time.Since(e.cachedSvcAt) < 5*time.Second {
+		cached := e.cachedSvcStatus
+		e.svcCacheMu.Unlock()
+		return cached
+	}
+	e.svcCacheMu.Unlock()
+
 	svc, _ := e.svcMgr.Status(e.serviceName)
-	e.Broadcast("status", e.OverviewStatus(svc, Profile{}, RuntimeModePortable, false))
+
+	e.svcCacheMu.Lock()
+	e.cachedSvcStatus = svc
+	e.cachedSvcAt = time.Now()
+	e.svcCacheMu.Unlock()
+	return svc
+}
+
+func (e *Engine) emitStatusSnapshotNow() {
+	if e.closed.Load() {
+		return
+	}
+	svc := e.getCachedServiceStatus()
+	e.Broadcast("status", e.OverviewStatus(svc, Profile{}, e.defaultMode, e.defaultMode == RuntimeModeService))
+}
+
+func (e *Engine) emitStatusSnapshot() {
+	if e.closed.Load() {
+		return
+	}
+	const minInterval = 250 * time.Millisecond
+	e.statusEmitMu.Lock()
+	elapsed := time.Since(e.lastStatusEmit)
+	if elapsed >= minInterval {
+		e.lastStatusEmit = time.Now()
+		if e.statusTimer != nil {
+			e.statusTimer.Stop()
+			e.statusTimer = nil
+		}
+		e.statusEmitMu.Unlock()
+		e.emitStatusSnapshotNow()
+		return
+	}
+	if e.statusTimer == nil {
+		wait := minInterval - elapsed
+		e.statusTimer = time.AfterFunc(wait, func() {
+			e.statusEmitMu.Lock()
+			e.statusTimer = nil
+			e.lastStatusEmit = time.Now()
+			e.statusEmitMu.Unlock()
+			e.emitStatusSnapshotNow()
+		})
+	}
+	e.statusEmitMu.Unlock()
 }
 
 // --- Logs ---
@@ -1135,6 +1281,13 @@ func (e *Engine) Close() {
 	e.closeOnce.Do(func() {
 		e.closed.Store(true)
 		close(e.stopCh)
+
+		e.statusEmitMu.Lock()
+		if e.statusTimer != nil {
+			e.statusTimer.Stop()
+			e.statusTimer = nil
+		}
+		e.statusEmitMu.Unlock()
 
 		_ = e.DisconnectVPN()
 		_ = e.StopTunnel()

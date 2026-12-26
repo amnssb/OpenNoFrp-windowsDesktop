@@ -1,16 +1,21 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
+  Check,
   CheckCircle2,
+  Copy,
   Edit3,
+  ExternalLink,
   Globe,
   Info,
   Loader2,
+  PlugZap,
   Plus,
   Power,
   RefreshCw,
   Search,
+  Settings,
   Trash2,
 } from 'lucide-react';
 import type {
@@ -22,12 +27,15 @@ import type {
 } from '../types';
 import { desktopAPI } from '../lib/bridge';
 import {
+  copyToClipboard,
   extractErrorMessage,
   formatBytes,
   formatLocalEndpoint,
   formatRemoteEndpoint,
+  getRuleOpenURL,
   healthMeta,
 } from '../lib/format';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 import { RuleDiagDrawer } from '../components/RuleDiagDrawer';
 import { RuleEditorModal } from '../components/RuleEditorModal';
 
@@ -37,7 +45,9 @@ interface RulesPageProps {
   activeProfile: Profile | null;
   initialHealthFilter?: 'all' | 'issue' | 'ok';
   initialSelectedRuleId?: number | null;
+  isActivePage?: boolean;
   onLocalRulesChange: (rules: RuleView[]) => void;
+  onOpenSettings: () => void;
   onInspectLogs: (keyword: string) => void;
   onNotify: (kind: 'success' | 'error' | 'info' | 'warning', message: string) => void;
 }
@@ -48,7 +58,9 @@ export function RulesPage({
   activeProfile,
   initialHealthFilter = 'all',
   initialSelectedRuleId = null,
+  isActivePage = true,
   onLocalRulesChange,
+  onOpenSettings,
   onInspectLogs,
   onNotify,
 }: RulesPageProps) {
@@ -69,8 +81,16 @@ export function RulesPage({
 
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingRule, setEditingRule] = useState<RuleView | null>(null);
+  const [openingEditor, setOpeningEditor] = useState(false);
   const [mutatingRuleId, setMutatingRuleId] = useState<number | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const [testingRuleId, setTestingRuleId] = useState<number | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<RuleView | null>(null);
+  const [copiedRuleId, setCopiedRuleId] = useState<number | null>(null);
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const clientsSeqRef = useRef(0);
+  const rulesSeqRef = useRef(0);
+  const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     setHealthFilter(initialHealthFilter);
@@ -82,60 +102,93 @@ export function RulesPage({
     }
   }, [initialSelectedRuleId]);
 
-  // Reset scope if profile changes and no longer has Panel API
   useEffect(() => {
     if (!hasPanelAPI && scope === 'panel') {
       setScope('local');
     }
   }, [hasPanelAPI, scope]);
 
-  const loadPanelClients = async () => {
+  useEffect(() => {
+    const onFocusSearch = () => {
+      if (isActivePage) {
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
+    };
+    window.addEventListener('opennofrp:focus-search', onFocusSearch);
+    return () => window.removeEventListener('opennofrp:focus-search', onFocusSearch);
+  }, [isActivePage]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const loadPanelClients = useCallback(async () => {
     if (!hasPanelAPI) return;
+    const seq = ++clientsSeqRef.current;
     setLoadingPanel(true);
     try {
       const list = (await desktopAPI.PanelListClients()) ?? [];
+      if (seq !== clientsSeqRef.current) return;
       setClients(list);
       const preferred =
         list.find((c) => c.id === overview?.client_id)?.id ||
         list[0]?.id ||
         overview?.client_id ||
         '';
-      setSelectedClientId((prev) => (prev && list.some((c) => c.id === prev) ? prev : preferred));
+      setSelectedClientId((prev) =>
+        prev && list.some((c) => c.id === prev) ? prev : preferred,
+      );
     } catch (err) {
+      if (seq !== clientsSeqRef.current) return;
       onNotify('error', `获取面板客户端列表失败: ${extractErrorMessage(err)}`);
     } finally {
-      setLoadingPanel(false);
+      if (seq === clientsSeqRef.current) {
+        setLoadingPanel(false);
+      }
     }
-  };
+  }, [hasPanelAPI, overview?.client_id, onNotify]);
 
-  const loadPanelRules = async (cid: string) => {
-    if (!hasPanelAPI || !cid) return;
-    setLoadingPanel(true);
-    try {
-      const list = (await desktopAPI.PanelListRules(cid)) ?? [];
-      setPanelRules(list);
-    } catch (err) {
-      onNotify('error', `获取面板规则失败: ${extractErrorMessage(err)}`);
-    } finally {
-      setLoadingPanel(false);
-    }
-  };
+  const loadPanelRules = useCallback(
+    async (cid: string) => {
+      if (!hasPanelAPI || !cid) return;
+      const seq = ++rulesSeqRef.current;
+      setLoadingPanel(true);
+      try {
+        const list = (await desktopAPI.PanelListRules(cid)) ?? [];
+        if (seq !== rulesSeqRef.current) return;
+        setPanelRules(list);
+      } catch (err) {
+        if (seq !== rulesSeqRef.current) return;
+        onNotify('error', `获取面板规则失败: ${extractErrorMessage(err)}`);
+      } finally {
+        if (seq === rulesSeqRef.current) {
+          setLoadingPanel(false);
+        }
+      }
+    },
+    [hasPanelAPI, onNotify],
+  );
 
   useEffect(() => {
     if (scope === 'panel' && hasPanelAPI) {
       void loadPanelClients();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scope, hasPanelAPI, activeProfile?.id]);
+  }, [scope, hasPanelAPI, activeProfile?.id, loadPanelClients]);
 
   useEffect(() => {
     if (scope === 'panel' && hasPanelAPI && selectedClientId) {
       void loadPanelRules(selectedClientId);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scope, hasPanelAPI, selectedClientId]);
+  }, [scope, hasPanelAPI, selectedClientId, loadPanelRules]);
 
   const sourceRules = scope === 'panel' ? panelRules : localRules;
+  const isRemoteNode =
+    scope === 'panel' && Boolean(selectedClientId) && selectedClientId !== overview?.client_id;
 
   const filteredRules = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -151,7 +204,7 @@ export function RulesPage({
           r.protocol,
           r.domains ?? '',
           r.path_prefix ?? '',
-          formatRemoteEndpoint(r),
+          formatRemoteEndpoint(r, overview?.server_address),
           formatLocalEndpoint(r),
         ]
           .join(' ')
@@ -160,12 +213,18 @@ export function RulesPage({
       }
       return true;
     });
-  }, [sourceRules, search, protoFilter, healthFilter]);
+  }, [sourceRules, search, protoFilter, healthFilter, overview?.server_address]);
 
   const drawerRule = useMemo(
     () => sourceRules.find((r) => r.id === drawerRuleId) ?? null,
     [sourceRules, drawerRuleId],
   );
+
+  const handleScopeChange = (nextScope: 'local' | 'panel') => {
+    if (nextScope === scope) return;
+    setDrawerRuleId(null);
+    setScope(nextScope);
+  };
 
   const handleRefreshDiagnostics = async () => {
     setRefreshingDiag(true);
@@ -184,19 +243,29 @@ export function RulesPage({
   };
 
   const handleOpenCreate = async () => {
-    if (clients.length === 0 && hasPanelAPI) {
-      await loadPanelClients();
+    setOpeningEditor(true);
+    try {
+      if (clients.length === 0 && hasPanelAPI) {
+        await loadPanelClients();
+      }
+      setEditingRule(null);
+      setEditorOpen(true);
+    } finally {
+      setOpeningEditor(false);
     }
-    setEditingRule(null);
-    setEditorOpen(true);
   };
 
   const handleOpenEdit = async (rule: RuleView) => {
-    if (clients.length === 0 && hasPanelAPI) {
-      await loadPanelClients();
+    setOpeningEditor(true);
+    try {
+      if (clients.length === 0 && hasPanelAPI) {
+        await loadPanelClients();
+      }
+      setEditingRule(rule);
+      setEditorOpen(true);
+    } finally {
+      setOpeningEditor(false);
     }
-    setEditingRule(rule);
-    setEditorOpen(true);
   };
 
   const handleSubmitRule = async (ruleId: number | null, req: PanelRuleMutationRequest) => {
@@ -233,11 +302,13 @@ export function RulesPage({
     }
   };
 
-  const handleDeleteRule = async (rule: RuleView) => {
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    const rule = deleteTarget;
     setMutatingRuleId(rule.id);
     try {
       await desktopAPI.PanelDeleteRule(rule.id);
-      setConfirmDeleteId(null);
+      setDeleteTarget(null);
       if (drawerRuleId === rule.id) setDrawerRuleId(null);
       onNotify('success', `已删除规则「${rule.name}」`);
       if (scope === 'panel' && selectedClientId) {
@@ -250,6 +321,48 @@ export function RulesPage({
       onNotify('error', `删除规则失败: ${extractErrorMessage(err)}`);
     } finally {
       setMutatingRuleId(null);
+    }
+  };
+
+  const handleCopyEndpoint = async (rule: RuleView) => {
+    const endpoint = formatRemoteEndpoint(rule, overview?.server_address);
+    const ok = await copyToClipboard(endpoint);
+    if (ok) {
+      setCopiedRuleId(rule.id);
+      onNotify('info', `已复制公网入口: ${endpoint}`);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedRuleId(null);
+      }, 1500);
+    }
+  };
+
+  const handleOpenInBrowser = async (url: string) => {
+    try {
+      await desktopAPI.OpenExternalURL(url);
+    } catch (err) {
+      onNotify('error', `无法打开链接: ${extractErrorMessage(err)}`);
+    }
+  };
+
+  const handleQuickPortTest = async (rule: RuleView) => {
+    setTestingRuleId(rule.id);
+    try {
+      const host = rule.local_ip || '127.0.0.1';
+      const res = await desktopAPI.TestLocalPort(host, rule.local_port);
+      if (res.reachable) {
+        onNotify('success', `本机 ${host}:${rule.local_port} 可达 (${res.latency_ms} ms)`);
+      } else {
+        onNotify(
+          'warning',
+          `本机 ${host}:${rule.local_port} 不可达: ${res.error || '端口未响应'}`,
+        );
+      }
+    } catch (err) {
+      onNotify('error', `端口测试失败: ${extractErrorMessage(err)}`);
+    } finally {
+      setTestingRuleId(null);
     }
   };
 
@@ -296,11 +409,22 @@ export function RulesPage({
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
+          {!hasPanelAPI && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg btn-secondary text-[var(--primary)] font-medium cursor-pointer"
+            >
+              <Settings className="w-3.5 h-3.5" />
+              <span>配置 Panel API →</span>
+            </button>
+          )}
+
           {hasPanelAPI && (
             <div className="inline-flex rounded-lg border border-[var(--border)] p-0.5 bg-[var(--card)] text-xs">
               <button
                 type="button"
-                onClick={() => setScope('local')}
+                onClick={() => handleScopeChange('local')}
                 className={`px-2.5 py-1 rounded-md font-medium cursor-pointer transition-colors ${
                   scope === 'local'
                     ? 'bg-[var(--primary)] text-[var(--primary-foreground)]'
@@ -311,7 +435,7 @@ export function RulesPage({
               </button>
               <button
                 type="button"
-                onClick={() => setScope('panel')}
+                onClick={() => handleScopeChange('panel')}
                 className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-medium cursor-pointer transition-colors ${
                   scope === 'panel'
                     ? 'bg-[var(--primary)] text-[var(--primary-foreground)]'
@@ -333,10 +457,15 @@ export function RulesPage({
           {canMutatePanel && (
             <button
               type="button"
-              onClick={handleOpenCreate}
+              disabled={openingEditor}
+              onClick={() => void handleOpenCreate()}
               className="inline-flex items-center gap-1.5 text-xs px-3.5 py-2 rounded-lg btn-primary font-medium cursor-pointer"
             >
-              <Plus className="w-3.5 h-3.5" />
+              {openingEditor ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Plus className="w-3.5 h-3.5" />
+              )}
               <span>新建规则</span>
             </button>
           )}
@@ -350,7 +479,10 @@ export function RulesPage({
             <span className="text-[var(--muted-foreground)] font-medium">目标客户端节点:</span>
             <select
               value={selectedClientId}
-              onChange={(e) => setSelectedClientId(e.target.value)}
+              onChange={(e) => {
+                setDrawerRuleId(null);
+                setSelectedClientId(e.target.value);
+              }}
               disabled={loadingPanel}
               className="input-field rounded-lg px-3 py-1.5 text-xs cursor-pointer min-w-[220px]"
             >
@@ -389,10 +521,11 @@ export function RulesPage({
         <div className="relative flex-1 min-w-[200px] max-w-xs">
           <Search className="w-3.5 h-3.5 text-[var(--muted-foreground)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
+            ref={searchInputRef}
             type="search"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="搜索规则名、域名或端口..."
+            placeholder="搜索规则名、域名或端口... (Ctrl+F)"
             className="w-full text-xs input-field rounded-lg pl-8 pr-3 py-2"
           />
         </div>
@@ -425,7 +558,7 @@ export function RulesPage({
         <button
           type="button"
           disabled={refreshingDiag}
-          onClick={handleRefreshDiagnostics}
+          onClick={() => void handleRefreshDiagnostics()}
           className="ml-auto inline-flex items-center gap-1.5 text-xs px-3 py-2 rounded-lg btn-secondary cursor-pointer"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${refreshingDiag ? 'animate-spin' : ''}`} />
@@ -454,16 +587,31 @@ export function RulesPage({
                     colSpan={6}
                     className="py-12 px-4 text-center text-[var(--muted-foreground)]"
                   >
-                    {sourceRules.length === 0
-                      ? '当前暂无转发规则。连接服务端后会自动同步下发，或在启用 Panel API 后点击「新建规则」。'
-                      : '没有符合当前筛选条件的转发规则'}
+                    <div className="space-y-2.5">
+                      <div>
+                        {sourceRules.length === 0
+                          ? '当前暂无转发规则。连接服务端后会自动同步下发，或在启用 Panel API 后点击「新建规则」。'
+                          : '没有符合当前筛选条件的转发规则'}
+                      </div>
+                      {sourceRules.length === 0 && !hasPanelAPI && (
+                        <button
+                          type="button"
+                          onClick={onOpenSettings}
+                          className="inline-flex items-center gap-1 text-xs px-3 py-1.5 rounded-lg btn-secondary text-[var(--primary)] font-medium cursor-pointer"
+                        >
+                          <span>配置 Panel API →</span>
+                        </button>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ) : (
                 filteredRules.map((rule) => {
                   const busy = mutatingRuleId === rule.id;
+                  const testing = testingRuleId === rule.id;
                   const totalTraffic = (rule.bytes_in || 0) + (rule.bytes_out || 0);
-                  const isConfirmingDel = confirmDeleteId === rule.id;
+                  const publicEndpoint = formatRemoteEndpoint(rule, overview?.server_address);
+                  const openURL = getRuleOpenURL(rule, overview?.server_address);
 
                   return (
                     <tr
@@ -500,8 +648,34 @@ export function RulesPage({
                       </td>
 
                       <td className="py-3 px-3 cell-pad mono">
-                        <div className="text-[var(--foreground)]">
-                          {formatRemoteEndpoint(rule)}
+                        <div className="flex items-center gap-1.5 text-[var(--foreground)]">
+                          <span className="truncate max-w-[220px]" title={publicEndpoint}>
+                            {publicEndpoint}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyEndpoint(rule)}
+                            className="p-1 rounded hover:bg-[var(--secondary)] text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer shrink-0"
+                            title="复制公网入口"
+                            aria-label="复制公网入口"
+                          >
+                            {copiedRuleId === rule.id ? (
+                              <Check className="w-3 h-3 text-[var(--success)]" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                          </button>
+                          {openURL && (
+                            <button
+                              type="button"
+                              onClick={() => void handleOpenInBrowser(openURL)}
+                              className="p-1 rounded hover:bg-[var(--secondary)] text-[var(--primary)] cursor-pointer shrink-0"
+                              title={`在浏览器中打开 ${openURL}`}
+                              aria-label="在浏览器中打开"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                            </button>
+                          )}
                         </div>
                         <div className="text-[var(--muted-foreground)]">
                           → {formatLocalEndpoint(rule)}
@@ -519,6 +693,23 @@ export function RulesPage({
 
                       <td className="py-3 px-4 cell-pad text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">
+                          {!isRemoteNode && (
+                            <button
+                              type="button"
+                              disabled={testing}
+                              onClick={() => void handleQuickPortTest(rule)}
+                              className="p-1.5 rounded-md btn-secondary cursor-pointer"
+                              title="测试本机端口连通性"
+                              aria-label="测试本机端口连通性"
+                            >
+                              {testing ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <PlugZap className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          )}
+
                           {canMutatePanel && (
                             <>
                               <button
@@ -543,7 +734,7 @@ export function RulesPage({
                               </button>
                               <button
                                 type="button"
-                                disabled={busy}
+                                disabled={busy || openingEditor}
                                 onClick={() => void handleOpenEdit(rule)}
                                 className="p-1.5 rounded-md btn-secondary cursor-pointer"
                                 title="编辑规则"
@@ -551,28 +742,16 @@ export function RulesPage({
                               >
                                 <Edit3 className="w-3.5 h-3.5" />
                               </button>
-                              {isConfirmingDel ? (
-                                <button
-                                  type="button"
-                                  disabled={busy}
-                                  onClick={() => void handleDeleteRule(rule)}
-                                  onMouseLeave={() => setConfirmDeleteId(null)}
-                                  className="px-2 py-1 rounded-md pill-error font-medium cursor-pointer"
-                                >
-                                  确认删除
-                                </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  disabled={busy}
-                                  onClick={() => setConfirmDeleteId(rule.id)}
-                                  className="p-1.5 rounded-md btn-secondary text-[var(--error)] cursor-pointer"
-                                  title="删除规则"
-                                  aria-label="删除规则"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              )}
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => setDeleteTarget(rule)}
+                                className="p-1.5 rounded-md btn-secondary text-[var(--error)] cursor-pointer"
+                                title="删除规则"
+                                aria-label="删除规则"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
                             </>
                           )}
                           <button
@@ -597,6 +776,7 @@ export function RulesPage({
       <RuleDiagDrawer
         rule={drawerRule}
         refreshing={refreshingDiag}
+        isRemoteNode={isRemoteNode}
         onClose={() => setDrawerRuleId(null)}
         onRefresh={() => void handleRefreshDiagnostics()}
         onInspectLogs={onInspectLogs}
@@ -610,6 +790,22 @@ export function RulesPage({
         defaultClientId={selectedClientId || overview?.client_id || ''}
         onClose={() => setEditorOpen(false)}
         onSubmit={handleSubmitRule}
+      />
+
+      {/* Delete Rule ConfirmDialog */}
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title="确认删除转发规则"
+        message={
+          deleteTarget
+            ? `确定要删除规则「${deleteTarget.name}」(${deleteTarget.protocol.toUpperCase()} ${formatRemoteEndpoint(deleteTarget, overview?.server_address)} → ${formatLocalEndpoint(deleteTarget)}) 吗？此操作将立即同步至服务端且不可撤销。`
+            : ''
+        }
+        confirmLabel="确认删除"
+        variant="danger"
+        busy={deleteTarget !== null && mutatingRuleId === deleteTarget.id}
+        onConfirm={handleConfirmDelete}
+        onCancel={() => setDeleteTarget(null)}
       />
     </div>
   );

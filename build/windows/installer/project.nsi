@@ -28,7 +28,7 @@ RequestExecutionLevel admin
   !define PRODUCT_PUBLISHER "OpenNoFrp Community"
 !endif
 !ifndef PRODUCT_WEB_SITE
-  !define PRODUCT_WEB_SITE "https://github.com/YearnstudioHorizon/OpenNoFrp"
+  !define PRODUCT_WEB_SITE "https://github.com/amnssb/OpenNoFrp-windowsDesktop"
 !endif
 !ifndef PRODUCT_VERSION
   !define PRODUCT_VERSION "0.1.0"
@@ -86,16 +86,16 @@ ShowUnInstDetails show
 !define MUI_LANGDLL_REGISTRY_KEY "${REG_APP_KEY}"
 !define MUI_LANGDLL_REGISTRY_VALUENAME "InstallerLanguage"
 
-; Finish page checkboxes:
-; 1. Launch OpenNoFrp Desktop (de-elevated via explorer.exe)
-; 2. Register & start OpenNoFrpClient Windows SCM service (optional, checked by default)
+; Finish page checkboxes (MUI_FINISHPAGE_RUN executes before MUI_FINISHPAGE_SHOWREADME):
+; 1. Register & start OpenNoFrpClient Windows SCM service (runs first so pipe is ready)
+; 2. Launch OpenNoFrp Desktop (de-elevated via explorer.exe)
 !define MUI_FINISHPAGE_RUN
-!define MUI_FINISHPAGE_RUN_TEXT "$(STR_FINISH_LAUNCH)"
-!define MUI_FINISHPAGE_RUN_FUNCTION "LaunchAppDeElevated"
+!define MUI_FINISHPAGE_RUN_TEXT "$(STR_FINISH_REGISTER_SERVICE)"
+!define MUI_FINISHPAGE_RUN_FUNCTION "InstallAndStartService"
 
 !define MUI_FINISHPAGE_SHOWREADME
-!define MUI_FINISHPAGE_SHOWREADME_TEXT "$(STR_FINISH_REGISTER_SERVICE)"
-!define MUI_FINISHPAGE_SHOWREADME_FUNCTION "InstallAndStartService"
+!define MUI_FINISHPAGE_SHOWREADME_TEXT "$(STR_FINISH_LAUNCH)"
+!define MUI_FINISHPAGE_SHOWREADME_FUNCTION "LaunchAppDeElevated"
 
 ; -----------------------------------------------------------------------------
 ; Variables
@@ -160,7 +160,6 @@ LangString STR_SEC_STARTMENU_DESC ${LANG_SIMPCHINESE} "在系统开始菜单中�
 LangString STR_SEC_DESKTOP ${LANG_SIMPCHINESE} "创建桌面快捷方式"
 LangString STR_SEC_DESKTOP_DESC ${LANG_SIMPCHINESE} "在桌面上创建 OpenNoFrp Desktop 快捷方式。"
 
-LangString STR_WEBVIEW2_MISSING_TITLE ${LANG_SIMPCHINESE} "需要 Microsoft Edge WebView2 运行时"
 LangString STR_WEBVIEW2_PROMPT ${LANG_SIMPCHINESE} "未检测到 Microsoft Edge WebView2 Evergreen 运行时。OpenNoFrp Desktop 图形界面依赖 WebView2 渲染。$\r$\n$\r$\n是否立即自动下载并安装官方 WebView2 运行时？$\r$\n• 点击「是」：在线下载并静默安装（推荐）$\r$\n• 点击「否」：跳过并继续安装（稍后可手动安装）$\r$\n• 点击「取消」：退出安装程序"
 LangString STR_WEBVIEW2_DOWNLOADING ${LANG_SIMPCHINESE} "正在下载并安装 Microsoft Edge WebView2 运行时..."
 LangString STR_WEBVIEW2_FAILED ${LANG_SIMPCHINESE} "自动安装 Microsoft Edge WebView2 运行时失败。将为您打开官方下载页面，您可手动安装后启动 OpenNoFrp Desktop。"
@@ -172,6 +171,7 @@ LangString STR_SERVICE_INSTALL_FAIL ${LANG_SIMPCHINESE} "注册 OpenNoFrpClient 
 LangString STR_UNINST_KEEP_DATA ${LANG_SIMPCHINESE} "是否保留位于以下目录的配置、客户端凭据与日志？$\r$\n$\r$\n$DataDir$\r$\n$\r$\n选择「是」保留数据以便重装或迁移（推荐）；选择「否」将删除 OpenNoFrp 配置文件与日志。"
 LangString STR_UNINST_SHORTCUT ${LANG_SIMPCHINESE} "卸载 OpenNoFrp Desktop"
 LangString STR_X64_REQUIRED ${LANG_SIMPCHINESE} "此安装包为 64 位 Windows 构建，无法在 32 位系统上运行。"
+LangString STR_ARM64_REQUIRED ${LANG_SIMPCHINESE} "此安装包为 ARM64 架构 Windows 构建，无法在当前系统架构上运行。"
 
 ; English strings
 LangString STR_DATADIR_TITLE ${LANG_ENGLISH} "Choose Data Location"
@@ -189,7 +189,6 @@ LangString STR_SEC_STARTMENU_DESC ${LANG_ENGLISH} "Create Start Menu shortcuts f
 LangString STR_SEC_DESKTOP ${LANG_ENGLISH} "Desktop Shortcut"
 LangString STR_SEC_DESKTOP_DESC ${LANG_ENGLISH} "Create a Desktop shortcut for OpenNoFrp Desktop."
 
-LangString STR_WEBVIEW2_MISSING_TITLE ${LANG_ENGLISH} "Microsoft Edge WebView2 Runtime Required"
 LangString STR_WEBVIEW2_PROMPT ${LANG_ENGLISH} "Microsoft Edge WebView2 Evergreen Runtime was not detected. OpenNoFrp Desktop requires WebView2 for its UI.$\r$\n$\r$\nDownload and install the official WebView2 Runtime now?$\r$\n• Yes: Download and install silently (Recommended)$\r$\n• No: Continue without installing WebView2$\r$\n• Cancel: Abort installation"
 LangString STR_WEBVIEW2_DOWNLOADING ${LANG_ENGLISH} "Downloading and installing Microsoft Edge WebView2 Runtime..."
 LangString STR_WEBVIEW2_FAILED ${LANG_ENGLISH} "Automatic WebView2 installation failed. Opening the official Microsoft download page so you can install it manually."
@@ -201,6 +200,7 @@ LangString STR_SERVICE_INSTALL_FAIL ${LANG_ENGLISH} "Registering the OpenNoFrpCl
 LangString STR_UNINST_KEEP_DATA ${LANG_ENGLISH} "Keep existing OpenNoFrp configuration, credentials, and logs in:$\r$\n$\r$\n$DataDir$\r$\n$\r$\nClick Yes to preserve your data (Recommended), or No to remove OpenNoFrp configuration and log files."
 LangString STR_UNINST_SHORTCUT ${LANG_ENGLISH} "Uninstall OpenNoFrp Desktop"
 LangString STR_X64_REQUIRED ${LANG_ENGLISH} "This installer targets 64-bit Windows and cannot run on a 32-bit OS."
+LangString STR_ARM64_REQUIRED ${LANG_ENGLISH} "This installer targets Windows ARM64 and cannot run on the current system architecture."
 
 ; -----------------------------------------------------------------------------
 ; Helper Functions
@@ -247,17 +247,6 @@ Function EnsureWebView2Runtime
     Return
   ${EndIf}
 
-  ; If an offline bootstrapper exists next to the installer, run it directly.
-  IfFileExists "$EXEDIR\MicrosoftEdgeWebview2Setup.exe" 0 prompt_user
-    DetailPrint "$(STR_WEBVIEW2_DOWNLOADING)"
-    nsExec::ExecToLog '"$EXEDIR\MicrosoftEdgeWebview2Setup.exe" /silent /install'
-    Pop $0
-    Call CheckWebView2
-    ${If} $WebView2Installed == "1"
-      Return
-    ${EndIf}
-
-prompt_user:
   ${If} ${Silent}
     ; In silent mode, attempt unattended bootstrapper install without modal UI.
     Goto download_bootstrapper
@@ -269,7 +258,7 @@ prompt_user:
 download_bootstrapper:
   InitPluginsDir
   DetailPrint "$(STR_WEBVIEW2_DOWNLOADING)"
-  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri ''${WEBVIEW2_BOOTSTRAPPER_URL}'' -OutFile ''$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe''"'
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri '${WEBVIEW2_BOOTSTRAPPER_URL}' -OutFile '$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe'; $$sig = Get-AuthenticodeSignature -FilePath '$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe'; if ($$sig.Status -ne 'Valid' -or $$null -eq $$sig.SignerCertificate -or $$sig.SignerCertificate.Subject -notlike '*Microsoft*') { Remove-Item -LiteralPath '$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe' -Force -ErrorAction SilentlyContinue; exit 1 }"'
   Pop $0
   ${If} $0 == 0
   ${AndIf} ${FileExists} "$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe"
@@ -280,6 +269,8 @@ download_bootstrapper:
     ${If} $WebView2Installed == "1"
       Return
     ${EndIf}
+  ${Else}
+    Delete "$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe"
   ${EndIf}
 
   ${Unless} ${Silent}
@@ -291,10 +282,21 @@ skip_webview2:
 FunctionEnd
 
 Function .onInit
-  ${IfNot} ${RunningX64}
-    MessageBox MB_OK|MB_ICONSTOP "$(STR_X64_REQUIRED)"
-    Abort
-  ${EndIf}
+  !if "${BUILD_ARCH}" == "arm64"
+    ReadEnvStr $0 "PROCESSOR_ARCHITEW6432"
+    ${If} $0 == ""
+      ReadEnvStr $0 "PROCESSOR_ARCHITECTURE"
+    ${EndIf}
+    ${If} $0 != "ARM64"
+      MessageBox MB_OK|MB_ICONSTOP "$(STR_ARM64_REQUIRED)"
+      Abort
+    ${EndIf}
+  !else
+    ${IfNot} ${RunningX64}
+      MessageBox MB_OK|MB_ICONSTOP "$(STR_X64_REQUIRED)"
+      Abort
+    ${EndIf}
+  !endif
 
   SetRegView 64
   SetShellVarContext all
@@ -401,6 +403,17 @@ Function LaunchAppDeElevated
   Exec '"$WINDIR\explorer.exe" "$INSTDIR\${APP_EXE_NAME}"'
 FunctionEnd
 
+!macro StopRunningDesktopApp
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM "${APP_EXE_NAME}"'
+  Pop $0
+  ${If} $0 == 0
+    Sleep 1200
+    nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM "${APP_EXE_NAME}"'
+    Pop $0
+    Sleep 300
+  ${EndIf}
+!macroend
+
 ; -----------------------------------------------------------------------------
 ; Install Sections
 ; -----------------------------------------------------------------------------
@@ -414,6 +427,12 @@ Section "$(STR_SEC_CORE)" SecCore
   Call EnsureWebView2Runtime
 
   ; 2. If upgrading over an existing installation, stop running service & GUI gracefully
+  nsExec::ExecToLog '"$SYSDIR\cmd.exe" /C "$SYSDIR\sc.exe" query ${SERVICE_NAME} | "$SYSDIR\findstr.exe" /I "RUNNING"'
+  Pop $0
+  ${If} $0 == 0
+    StrCpy $WasServiceRunning "1"
+  ${EndIf}
+
   nsExec::ExecToStack '"$SYSDIR\sc.exe" query ${SERVICE_NAME}'
   Pop $0
   Pop $1
@@ -424,8 +443,9 @@ Section "$(STR_SEC_CORE)" SecCore
     nsExec::ExecToLog '"$SYSDIR\sc.exe" stop ${SERVICE_NAME}'
     Pop $2
     Sleep 1500
-    StrCpy $WasServiceRunning "1"
   ${EndIf}
+
+  !insertmacro StopRunningDesktopApp
 
   ; 3. Prepare InstallDir and hardened DataDir (SYSTEM + Administrators only)
   CreateDirectory "$INSTDIR"
@@ -527,7 +547,10 @@ fallback_sc_delete:
   Pop $0
 
 service_removed:
-  ; 2. Remove shortcuts and HKCU tray autostart entries (if set for current user)
+  ; 2. Gracefully close any running GUI/tray process before removing files
+  !insertmacro StopRunningDesktopApp
+
+  ; 3. Remove shortcuts and HKCU tray autostart entries (if set for current user)
   Delete "$DESKTOP\${PRODUCT_NAME}.lnk"
   Delete "$SMPROGRAMS\${PRODUCT_NAME}\${PRODUCT_NAME}.lnk"
   Delete "$SMPROGRAMS\${PRODUCT_NAME}\$(STR_UNINST_SHORTCUT).lnk"
@@ -536,14 +559,16 @@ service_removed:
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "OpenNoFrpDesktop"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "OpenNoFrp Desktop"
 
-  ; 3. Whitelist removal of installed application files only (never RMDir /r on $INSTDIR)
+  ; 4. Whitelist removal of installed application files only (never RMDir /r on $INSTDIR)
   Delete "$INSTDIR\${APP_EXE_NAME}"
   Delete "$INSTDIR\${APP_EXE_NAME}.bak"
+  Delete "$INSTDIR\*.bak"
+  Delete "$INSTDIR\*.old.*"
   Delete "$INSTDIR\WINTUN-LICENSE.txt"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
 
-  ; 4. Ask user whether to preserve %ProgramData%\OpenNoFrp\client (default: Yes / Keep)
+  ; 5. Ask user whether to preserve %ProgramData%\OpenNoFrp\client (default: Yes / Keep)
   ${If} $DataDir != ""
   ${AndIf} ${FileExists} "$DataDir\*.*"
     ${Unless} ${Silent}
@@ -554,7 +579,12 @@ service_removed:
         Delete "$DataDir\server-pin.toml"
         Delete "$DataDir\desktop-state.json"
         Delete "$DataDir\vpn-leases.json"
+        Delete "$DataDir\opennofrp-vpn.json"
+        Delete "$DataDir\active-profile.json"
         Delete "$DataDir\wintun.dll"
+        Delete "$DataDir\*.bak"
+        Delete "$DataDir\*.old.*"
+        RMDir /r "$DataDir\profiles"
         Delete "$DataDir\logs\client.log"
         Delete "$DataDir\logs\client.log.*"
         Delete "$DataDir\logs\daemon.log"
@@ -566,7 +596,7 @@ service_removed:
     ${EndUnless}
   ${EndIf}
 
-  ; 5. Remove registry keys
+  ; 6. Remove registry keys
   DeleteRegKey HKLM "${REG_UNINSTALL_KEY}"
   DeleteRegKey HKLM "${REG_APP_KEY}"
   DeleteRegKey /ifempty HKLM "Software\OpenNoFrp"

@@ -61,16 +61,43 @@ func ParseLevel(level string) slog.Level {
 	}
 }
 
+// Options 配置结构化日志记录器。
+// 当 Leveler 非空时，将优先使用 Leveler（例如 *slog.LevelVar）以支持运行时动态调整日志级别；
+// 否则使用 ParseLevel(Level)。
+type Options struct {
+	Level      string
+	Leveler    slog.Leveler
+	FilePath   string
+	AlsoStdout bool
+}
+
 // NewLogger 创建结构化日志记录器。
 // 当 filePath 非空时，自动创建父目录并以按大小轮转的方式写入日志文件（0600 + NTFS ACL）；
 // alsoStdout 为 true 且 filePath 非空时同时输出到 stdout 与文件；
 // filePath 为空时仅输出到 stdout。返回的 io.Closer 始终非 nil，可安全 defer Close()。
 func NewLogger(level, filePath string, alsoStdout bool) (*slog.Logger, io.Closer, error) {
-	return newLoggerWithLimits(level, filePath, alsoStdout, defaultMaxFileSize, defaultMaxBackups)
+	return NewLoggerWithOptions(Options{
+		Level:      level,
+		FilePath:   filePath,
+		AlsoStdout: alsoStdout,
+	})
+}
+
+// NewLoggerWithOptions 根据 Options 创建结构化日志记录器。
+func NewLoggerWithOptions(opts Options) (*slog.Logger, io.Closer, error) {
+	return newLoggerWithOptionsLimits(opts, defaultMaxFileSize, defaultMaxBackups)
 }
 
 func newLoggerWithLimits(level, filePath string, alsoStdout bool, maxBytes int64, maxBackups int) (*slog.Logger, io.Closer, error) {
-	filePath = strings.TrimSpace(filePath)
+	return newLoggerWithOptionsLimits(Options{
+		Level:      level,
+		FilePath:   filePath,
+		AlsoStdout: alsoStdout,
+	}, maxBytes, maxBackups)
+}
+
+func newLoggerWithOptionsLimits(opts Options, maxBytes int64, maxBackups int) (*slog.Logger, io.Closer, error) {
+	filePath := strings.TrimSpace(opts.FilePath)
 	var out io.Writer = os.Stdout
 	var closer io.Closer = noopCloser{}
 
@@ -80,15 +107,20 @@ func newLoggerWithLimits(level, filePath string, alsoStdout bool, maxBytes int64
 			return nil, nil, err
 		}
 		closer = rw
-		if alsoStdout {
+		if opts.AlsoStdout {
 			out = &tolerantMultiWriter{primary: rw, secondary: os.Stdout}
 		} else {
 			out = rw
 		}
 	}
 
+	var leveler slog.Leveler = ParseLevel(opts.Level)
+	if opts.Leveler != nil {
+		leveler = opts.Leveler
+	}
+
 	handler := slog.NewTextHandler(out, &slog.HandlerOptions{
-		Level: ParseLevel(level),
+		Level: leveler,
 	})
 	return slog.New(handler), closer, nil
 }

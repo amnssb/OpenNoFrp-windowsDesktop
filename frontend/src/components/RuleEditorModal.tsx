@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Loader2, X } from 'lucide-react';
 import type {
   PanelClientSummary,
@@ -6,6 +6,7 @@ import type {
   RuleView,
 } from '../types';
 import { extractErrorMessage } from '../lib/format';
+import { Modal } from './Modal';
 
 interface RuleEditorModalProps {
   open: boolean;
@@ -63,39 +64,60 @@ export function RuleEditorModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
+  const initialRuleRef = useRef(initialRule);
+  const clientsRef = useRef(clients);
+  const defaultClientIdRef = useRef(defaultClientId);
+  initialRuleRef.current = initialRule;
+  clientsRef.current = clients;
+  defaultClientIdRef.current = defaultClientId;
+
+  const initialRuleId = initialRule?.id ?? null;
+
   useEffect(() => {
     if (!open) return;
+    const rule = initialRuleRef.current;
+    const defClientId = defaultClientIdRef.current;
+    const clientList = clientsRef.current;
+
     setError('');
     setSubmitting(false);
-    if (initialRule) {
-      setClientId(initialRule.client_id || defaultClientId);
-      setName(initialRule.name || '');
-      setProtocol((initialRule.protocol || 'tcp').toLowerCase());
-      setLocalIP(initialRule.local_ip || '127.0.0.1');
-      setLocalPort(String(initialRule.local_port || ''));
-      setRemotePort(String(initialRule.remote_port || ''));
+    if (rule) {
+      setClientId(rule.client_id || defClientId);
+      setName(rule.name || '');
+      setProtocol((rule.protocol || 'tcp').toLowerCase());
+      setLocalIP(rule.local_ip || '127.0.0.1');
+      setLocalPort(String(rule.local_port || ''));
+      setRemotePort(String(rule.remote_port || ''));
       setRemotePortEnd(
-        initialRule.remote_port_end && initialRule.remote_port_end > initialRule.remote_port
-          ? String(initialRule.remote_port_end)
+        rule.remote_port_end && rule.remote_port_end > rule.remote_port
+          ? String(rule.remote_port_end)
           : '',
       );
-      setPreserveSourceIP(Boolean(initialRule.preserve_source_ip));
-      setProxyProtocol(initialRule.proxy_protocol ?? 0);
-      setEnabled(initialRule.enabled);
-      setDomains(initialRule.domains || '');
-      setPathPrefix(initialRule.path_prefix || '');
-      setTlsMode(initialRule.tls_mode || '');
-      setRedirectHTTPS(false);
-      setStripPrefix(false);
-      setHostRewrite('');
-      setGuardAllow('');
-      setGuardDeny('');
-      setMaxConnsPerIP('');
-      setConnRatePerMin('');
-      setBandwidthKBps('');
-      setShowAdvanced(false);
+      setPreserveSourceIP(Boolean(rule.preserve_source_ip));
+      setProxyProtocol(rule.proxy_protocol ?? 0);
+      setEnabled(rule.enabled);
+      setDomains(rule.domains || '');
+      setPathPrefix(rule.path_prefix || '');
+      setTlsMode(rule.tls_mode || '');
+      setRedirectHTTPS(Boolean(rule.redirect_https));
+      setStripPrefix(Boolean(rule.strip_prefix));
+      setHostRewrite(rule.host_rewrite || '');
+      setGuardAllow(rule.guard_allow || '');
+      setGuardDeny(rule.guard_deny || '');
+      setMaxConnsPerIP(rule.max_conns_per_ip > 0 ? String(rule.max_conns_per_ip) : '');
+      setConnRatePerMin(rule.conn_rate_per_min > 0 ? String(rule.conn_rate_per_min) : '');
+      setBandwidthKBps(rule.bandwidth_kbps > 0 ? String(rule.bandwidth_kbps) : '');
+
+      const hasAdvanced = Boolean(
+        rule.guard_allow ||
+          rule.guard_deny ||
+          rule.max_conns_per_ip > 0 ||
+          rule.conn_rate_per_min > 0 ||
+          rule.bandwidth_kbps > 0,
+      );
+      setShowAdvanced(hasAdvanced);
     } else {
-      setClientId(defaultClientId || clients[0]?.id || '');
+      setClientId(defClientId || clientList[0]?.id || '');
       setName('');
       setProtocol('tcp');
       setLocalIP('127.0.0.1');
@@ -118,16 +140,7 @@ export function RuleEditorModal({
       setBandwidthKBps('');
       setShowAdvanced(false);
     }
-  }, [open, initialRule, defaultClientId, clients]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !submitting) onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, submitting, onClose]);
+  }, [open, initialRuleId]);
 
   if (!open) return null;
 
@@ -166,8 +179,32 @@ export function RuleEditorModal({
       setError('端口段结束端口必须大于起始端口且不超过 65535');
       return;
     }
+    if (supportsRange && rPortEnd > rPort && lPort + (rPortEnd - rPort) > 65535) {
+      setError('端口段映射后的本机结束端口不能超过 65535');
+      return;
+    }
     if (isWebOrTLS && !domains.trim()) {
       setError(`${protocol.toUpperCase()} 规则请至少填写一个匹配域名`);
+      return;
+    }
+    if (protocol === 'tls' && tlsMode.trim() === 'off') {
+      setError('TLS 规则不能将 TLS 模式设为 off');
+      return;
+    }
+
+    const parseOptionalPositiveInt = (raw: string): number | undefined | null => {
+      const trimmed = raw.trim();
+      if (!trimmed) return undefined;
+      const num = Number(trimmed);
+      if (!Number.isInteger(num) || num <= 0) return null;
+      return num;
+    };
+
+    const parsedMaxConns = parseOptionalPositiveInt(maxConnsPerIP);
+    const parsedConnRate = parseOptionalPositiveInt(connRatePerMin);
+    const parsedBandwidth = parseOptionalPositiveInt(bandwidthKBps);
+    if (parsedMaxConns === null || parsedConnRate === null || parsedBandwidth === null) {
+      setError('单 IP 最大并发、新建速率与带宽上限必须为正整数');
       return;
     }
 
@@ -190,9 +227,9 @@ export function RuleEditorModal({
       host_rewrite: protocol === 'http' && hostRewrite.trim() ? hostRewrite.trim() : undefined,
       guard_allow: guardAllow.trim() || undefined,
       guard_deny: guardDeny.trim() || undefined,
-      max_conns_per_ip: maxConnsPerIP.trim() ? Number(maxConnsPerIP) : undefined,
-      conn_rate_per_min: connRatePerMin.trim() ? Number(connRatePerMin) : undefined,
-      bandwidth_kbps: bandwidthKBps.trim() ? Number(bandwidthKBps) : undefined,
+      max_conns_per_ip: parsedMaxConns,
+      conn_rate_per_min: parsedConnRate,
+      bandwidth_kbps: parsedBandwidth,
     };
 
     setSubmitting(true);
@@ -207,14 +244,14 @@ export function RuleEditorModal({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 bg-black/50 grid place-items-center p-4"
-      onClick={() => !submitting && onClose()}
+    <Modal
+      open={open}
+      onClose={onClose}
+      closeDisabled={submitting}
+      title={initialRule ? `编辑转发规则 #${initialRule.id}` : '新建面板转发规则'}
+      maxWidthClass="max-w-xl"
     >
-      <div
-        className="w-full max-w-xl max-h-[90vh] overflow-y-auto surface-card rounded-2xl p-5 sm:p-6 shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
-      >
+      <div>
         <div className="flex items-start justify-between gap-3 pb-3 border-b border-[var(--border)]">
           <div>
             <h2 className="text-base font-semibold">
@@ -258,8 +295,9 @@ export function RuleEditorModal({
               {clients.length > 0 ? (
                 <select
                   value={clientId}
+                  disabled={Boolean(initialRule)}
                   onChange={(e) => setClientId(e.target.value)}
-                  className="w-full input-field rounded-lg px-3 py-2 cursor-pointer"
+                  className="w-full input-field rounded-lg px-3 py-2 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                 >
                   {clients.map((c) => (
                     <option key={c.id} value={c.id}>
@@ -271,9 +309,10 @@ export function RuleEditorModal({
                 <input
                   type="text"
                   value={clientId}
+                  disabled={Boolean(initialRule)}
                   onChange={(e) => setClientId(e.target.value)}
                   placeholder="client_id"
-                  className="w-full mono input-field rounded-lg px-3 py-2"
+                  className="w-full mono input-field rounded-lg px-3 py-2 disabled:opacity-60 disabled:cursor-not-allowed"
                 />
               )}
             </div>
@@ -515,7 +554,7 @@ export function RuleEditorModal({
                     </label>
                     <input
                       type="number"
-                      min={0}
+                      min={1}
                       value={maxConnsPerIP}
                       onChange={(e) => setMaxConnsPerIP(e.target.value)}
                       placeholder="不限"
@@ -528,7 +567,7 @@ export function RuleEditorModal({
                     </label>
                     <input
                       type="number"
-                      min={0}
+                      min={1}
                       value={connRatePerMin}
                       onChange={(e) => setConnRatePerMin(e.target.value)}
                       placeholder="不限"
@@ -541,7 +580,7 @@ export function RuleEditorModal({
                     </label>
                     <input
                       type="number"
-                      min={0}
+                      min={1}
                       value={bandwidthKBps}
                       onChange={(e) => setBandwidthKBps(e.target.value)}
                       placeholder="不限"
@@ -573,6 +612,6 @@ export function RuleEditorModal({
           </div>
         </form>
       </div>
-    </div>
+    </Modal>
   );
 }

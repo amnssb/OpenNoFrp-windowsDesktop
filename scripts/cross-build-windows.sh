@@ -16,6 +16,7 @@ BUILD_DATE="${BUILD_DATE:-$(date -u +"%Y-%m-%dT%H:%M:%SZ")}"
 ARCHS="${ARCHS:-amd64 arm64}"
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/dist}"
 SKIP_FRONTEND="${SKIP_FRONTEND:-0}"
+SKIP_WINRES="${SKIP_WINRES:-0}"
 
 usage() {
   cat <<'EOF'
@@ -26,6 +27,7 @@ Options:
   --archs "<list>"    Space-separated Windows GOARCH list (default: "amd64 arm64")
   --out-dir <dir>     Output directory (default: ./dist)
   --skip-frontend     Skip building frontend/dist
+  --skip-winres       Skip generating Windows PE resources (.syso)
   -h, --help          Show this help message
 EOF
 }
@@ -46,6 +48,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-frontend)
       SKIP_FRONTEND=1
+      shift
+      ;;
+    --skip-winres)
+      SKIP_WINRES=1
       shift
       ;;
     -h|--help)
@@ -115,8 +121,25 @@ sha256_file() {
   fi
 }
 
+resolve_four_part_version() {
+  local numeric="${1%%[-+]*}"
+  local IFS='.'
+  read -r -a parts <<< "${numeric}"
+  local p0="${parts[0]:-0}"
+  local p1="${parts[1]:-0}"
+  local p2="${parts[2]:-0}"
+  local p3="${parts[3]:-0}"
+  printf '%s.%s.%s.%s' "$p0" "$p1" "$p2" "$p3"
+}
+
+cleanup() {
+  rm -f "${REPO_ROOT}"/cmd/opennofrp-desktop/rsrc_*.syso
+}
+trap cleanup EXIT
+
 CLEAN_VERSION="$(resolve_version "${VERSION}")"
 VERSION_TAG="v${CLEAN_VERSION}"
+VERSION_4="$(resolve_four_part_version "${CLEAN_VERSION}")"
 COMMIT="$(resolve_commit "${COMMIT}")"
 WINTUN_LICENSE="${REPO_ROOT}/internal/core/wintunutil/assets/WINTUN-LICENSE.txt"
 
@@ -157,7 +180,30 @@ LDFLAGS+=" -X opennofrp-windowsdesktop/internal/core/version.BuildDate=${BUILD_D
 
 ARTIFACTS=()
 
-# 2. Cross-compile pure-Go Windows executables and package portable zips
+# 2. Generate Windows PE resources (.syso)
+if [[ "${SKIP_WINRES}" != "1" ]]; then
+  log "Generating Windows PE resources (.syso) via go-winres..."
+  (
+    cd "${REPO_ROOT}"
+    if command -v go-winres >/dev/null 2>&1; then
+      go-winres make \
+        --in build/windows/winres/winres.json \
+        --out cmd/opennofrp-desktop/rsrc \
+        --arch amd64,arm64 \
+        --product-version "${CLEAN_VERSION}" \
+        --file-version "${VERSION_4}"
+    else
+      go run github.com/tc-hib/go-winres@v0.3.3 make \
+        --in build/windows/winres/winres.json \
+        --out cmd/opennofrp-desktop/rsrc \
+        --arch amd64,arm64 \
+        --product-version "${CLEAN_VERSION}" \
+        --file-version "${VERSION_4}"
+    fi
+  )
+fi
+
+# 3. Cross-compile pure-Go Windows executables and package portable zips
 for arch in ${ARCHS}; do
   bin_name="opennofrp-desktop-windows-${arch}.exe"
   bin_path="${OUT_DIR}/${bin_name}"
@@ -177,12 +223,20 @@ for arch in ${ARCHS}; do
 
   cp "${bin_path}" "${stage_dir}/opennofrp-desktop.exe"
   cp "${WINTUN_LICENSE}" "${stage_dir}/WINTUN-LICENSE.txt"
+  : > "${stage_dir}/portable.flag"
   cat > "${stage_dir}/PORTABLE-README.txt" <<EOF
 OpenNoFrp Desktop ${VERSION_TAG} (windows/${arch} Portable)
 ============================================================
 
+True Portable Mode (Zero C: Writes):
+- This archive includes an empty \`portable.flag\` file beside opennofrp-desktop.exe.
+- When \`portable.flag\` is present, all configs, profiles, credentials, state, and
+  logs are stored in a local \`data\\\` folder next to opennofrp-desktop.exe, with
+  zero writes to the C: drive (%AppData% / %ProgramData%).
+
 Quick Start:
-1. Run opennofrp-desktop.exe directly (runs as standard user).
+1. Extract this archive to any folder (e.g. D:\Apps\OpenNoFrp) and run
+   opennofrp-desktop.exe directly (runs as standard user).
 2. For transparent source-IP preservation (Wintun + gVisor) and background
    Windows SCM daemon mode, install the service from the in-app Services view
    or run in an Administrator PowerShell:

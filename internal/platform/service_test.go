@@ -154,6 +154,27 @@ func TestBuildServiceArgs(t *testing.T) {
 	if !reflect.DeepEqual(clientArgs, wantClient) {
 		t.Fatalf("client args = %#v, want %#v", clientArgs, wantClient)
 	}
+
+	defaultNamedArgs := BuildServiceArgs(ServiceInstallOptions{
+		Name:        DefaultServiceName,
+		ConfigPath:  `D:\OpenNoFrp\client.toml`,
+		RunAsDaemon: true,
+	})
+	wantDefaultNamed := []string{"daemon", "-c", `D:\OpenNoFrp\client.toml`}
+	if !reflect.DeepEqual(defaultNamedArgs, wantDefaultNamed) {
+		t.Fatalf("default named args = %#v, want %#v", defaultNamedArgs, wantDefaultNamed)
+	}
+
+	customArgs := BuildServiceArgs(ServiceInstallOptions{
+		Name:        "OpenNoFrpCustom",
+		ConfigPath:  `D:\OpenNoFrp\client.toml`,
+		StateDir:    `D:\OpenNoFrp`,
+		RunAsDaemon: true,
+	})
+	wantCustom := []string{"daemon", "-name", "OpenNoFrpCustom", "-c", `D:\OpenNoFrp\client.toml`, "-state-dir", `D:\OpenNoFrp`}
+	if !reflect.DeepEqual(customArgs, wantCustom) {
+		t.Fatalf("custom args = %#v, want %#v", customArgs, wantCustom)
+	}
 }
 
 func TestValidateHTTPURL(t *testing.T) {

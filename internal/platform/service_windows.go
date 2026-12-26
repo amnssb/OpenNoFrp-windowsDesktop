@@ -27,7 +27,31 @@ const (
 	servicePendingWaitHintMS      = 10000
 	serviceStopCheckPointInterval = 2 * time.Second
 	hkcuRunRegistryPath           = `Software\Microsoft\Windows\CurrentVersion\Run`
+	seeMaskNoCloseProcess         = 0x00000040
 )
+
+var (
+	svcShell32          = windows.NewLazySystemDLL("shell32.dll")
+	procShellExecuteExW = svcShell32.NewProc("ShellExecuteExW")
+)
+
+type shellExecuteInfoW struct {
+	cbSize       uint32
+	fMask        uint32
+	hwnd         windows.Handle
+	lpVerb       *uint16
+	lpFile       *uint16
+	lpParameters *uint16
+	lpDirectory  *uint16
+	nShow        int32
+	hInstApp     windows.Handle
+	lpIDList     uintptr
+	lpClass      *uint16
+	hkeyClass    windows.Handle
+	dwHotKey     uint32
+	hIcon        windows.Handle
+	hProcess     windows.Handle
+}
 
 type windowsServiceManager struct{}
 
@@ -497,8 +521,42 @@ func (m *windowsServiceManager) RunElevated(exe string, args []string) error {
 		cwdPtr, _ = windows.UTF16PtrFromString(dir)
 	}
 
-	if err := windows.ShellExecute(0, verbPtr, exePtr, argsPtr, cwdPtr, windows.SW_SHOWNORMAL); err != nil {
-		return fmt.Errorf("ShellExecute runas %s: %w", exe, err)
+	sei := shellExecuteInfoW{
+		cbSize:       uint32(unsafe.Sizeof(shellExecuteInfoW{})),
+		fMask:        seeMaskNoCloseProcess,
+		lpVerb:       verbPtr,
+		lpFile:       exePtr,
+		lpParameters: argsPtr,
+		lpDirectory:  cwdPtr,
+		nShow:        windows.SW_SHOWNORMAL,
+	}
+	ok, _, callErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&sei)))
+	runtime.KeepAlive(verbPtr)
+	runtime.KeepAlive(exePtr)
+	runtime.KeepAlive(argsPtr)
+	runtime.KeepAlive(cwdPtr)
+	if ok == 0 {
+		return fmt.Errorf("ShellExecuteExW runas %s: %w", exe, callErr)
+	}
+	if sei.hProcess == 0 {
+		return nil
+	}
+	defer windows.CloseHandle(sei.hProcess)
+
+	event, waitErr := windows.WaitForSingleObject(sei.hProcess, windows.INFINITE)
+	if waitErr != nil {
+		return fmt.Errorf("wait elevated process %s: %w", exe, waitErr)
+	}
+	if event != windows.WAIT_OBJECT_0 {
+		return fmt.Errorf("wait elevated process %s returned state %d", exe, event)
+	}
+
+	var exitCode uint32
+	if err := windows.GetExitCodeProcess(sei.hProcess, &exitCode); err != nil {
+		return fmt.Errorf("query elevated process %s exit code: %w", exe, err)
+	}
+	if exitCode != 0 {
+		return fmt.Errorf("elevated process %s exited with code %d", exe, exitCode)
 	}
 	return nil
 }

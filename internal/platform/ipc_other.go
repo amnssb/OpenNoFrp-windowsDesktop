@@ -57,3 +57,8 @@ func DialLocalIPC(ctx context.Context, addr string) (net.Conn, error) {
 	sockPath := resolveIPCAddr(addr)
 	return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
 }
+
+// PeerProcessInfo is not supported on non-Windows platforms.
+func PeerProcessInfo(conn net.Conn) (pid uint32, exePath string, err error) {
+	return 0, "", ErrUnsupportedPlatform
+}
