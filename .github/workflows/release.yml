@@ -206,12 +206,15 @@ jobs:
             -OutDir dist
 
       - name: Optional Authenticode sign Windows executables
-        if: ${{ secrets.WINDOWS_SIGN_CERT_PFX != '' }}
         env:
           WINDOWS_SIGN_CERT_PFX: ${{ secrets.WINDOWS_SIGN_CERT_PFX }}
           WINDOWS_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
         shell: pwsh
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_CERT_PFX)) {
+            Write-Host 'No WINDOWS_SIGN_CERT_PFX configured; skipping Authenticode signing.'
+            exit 0
+          }
           $pfxPath = Join-Path $env:RUNNER_TEMP 'codesign.pfx'
           try {
             [System.IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_SIGN_CERT_PFX))
@@ -234,11 +237,14 @@ jobs:
           }
 
       - name: Optional Ed25519 sign SHA256SUMS.txt
-        if: ${{ secrets.RELEASE_ED25519_KEY != '' }}
         env:
           RELEASE_ED25519_KEY: ${{ secrets.RELEASE_ED25519_KEY }}
         shell: pwsh
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:RELEASE_ED25519_KEY)) {
+            Write-Host 'No RELEASE_ED25519_KEY configured; skipping Ed25519 manifest signing.'
+            exit 0
+          }
           $keyPath = Join-Path $env:RUNNER_TEMP 'release-ed25519.pem'
           try {
             $utf8NoBom = New-Object System.Text.UTF8Encoding($false)

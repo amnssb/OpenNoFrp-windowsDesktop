@@ -31,10 +31,10 @@ RequestExecutionLevel admin
   !define PRODUCT_WEB_SITE "https://github.com/amnssb/OpenNoFrp-windowsDesktop"
 !endif
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "0.1.0"
+  !define PRODUCT_VERSION "0.1.1"
 !endif
 !ifndef PRODUCT_VERSION_4
-  !define PRODUCT_VERSION_4 "0.1.0.0"
+  !define PRODUCT_VERSION_4 "0.1.1.0"
 !endif
 !ifndef BUILD_ARCH
   !define BUILD_ARCH "amd64"
@@ -258,7 +258,7 @@ Function EnsureWebView2Runtime
 download_bootstrapper:
   InitPluginsDir
   DetailPrint "$(STR_WEBVIEW2_DOWNLOADING)"
-  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri '${WEBVIEW2_BOOTSTRAPPER_URL}' -OutFile '$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe'; $$sig = Get-AuthenticodeSignature -FilePath '$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe'; if ($$sig.Status -ne 'Valid' -or $$null -eq $$sig.SignerCertificate -or $$sig.SignerCertificate.Subject -notlike '*Microsoft*') { Remove-Item -LiteralPath '$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe' -Force -ErrorAction SilentlyContinue; exit 1 }"'
+  nsExec::ExecToLog `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri '${WEBVIEW2_BOOTSTRAPPER_URL}' -OutFile '$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe'; $$sig = Get-AuthenticodeSignature -FilePath '$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe'; if ($$sig.Status -ne 'Valid' -or $$null -eq $$sig.SignerCertificate -or $$sig.SignerCertificate.Subject -notlike '*Microsoft*') { Remove-Item -LiteralPath '$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe' -Force -ErrorAction SilentlyContinue; exit 1 }"`
   Pop $0
   ${If} $0 == 0
   ${AndIf} ${FileExists} "$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe"
@@ -427,7 +427,7 @@ Section "$(STR_SEC_CORE)" SecCore
   Call EnsureWebView2Runtime
 
   ; 2. If upgrading over an existing installation, stop running service & GUI gracefully
-  nsExec::ExecToLog '"$SYSDIR\cmd.exe" /C "$SYSDIR\sc.exe" query ${SERVICE_NAME} | "$SYSDIR\findstr.exe" /I "RUNNING"'
+  nsExec::ExecToLog `"$SYSDIR\cmd.exe" /C ""$SYSDIR\sc.exe" query ${SERVICE_NAME} | "$SYSDIR\findstr.exe" /I "RUNNING""`
   Pop $0
   ${If} $0 == 0
     StrCpy $WasServiceRunning "1"

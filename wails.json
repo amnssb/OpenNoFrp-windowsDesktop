@@ -12,7 +12,7 @@
   "info": {
     "companyName": "OpenNoFrp",
     "productName": "OpenNoFrp Desktop",
-    "productVersion": "0.1.0",
+    "productVersion": "0.1.1",
     "copyright": "Copyright (c) 2026 OpenNoFrp Contributors",
     "comments": "OpenNoFrp Windows Desktop Client (Tunnel + Source-IP Diagnostics + Temp VPN)"
   }
