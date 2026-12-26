@@ -134,7 +134,7 @@ flowchart TD
 .\scripts\build-windows.ps1
 
 # 同时构建 amd64 与 arm64，并指定版本号
-.\scripts\build-windows.ps1 -Version 0.1.2 -Arch all
+.\scripts\build-windows.ps1 -Version 0.1.3 -Arch all
 ```
 
 ### 2. Linux / macOS 纯 Go 交叉编译 Windows 产物
@@ -146,7 +146,7 @@ flowchart TD
 ./scripts/cross-build-windows.sh
 
 # 仅指定版本号或架构
-./scripts/cross-build-windows.sh --version 0.1.2 --archs "amd64 arm64"
+./scripts/cross-build-windows.sh --version 0.1.3 --archs "amd64 arm64"
 ```
 
 ### 3. 测试与静态检查
