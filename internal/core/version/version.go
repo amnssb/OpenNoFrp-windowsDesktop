@@ -9,7 +9,7 @@ import (
 // Version 是当前程序的语义化版本号，可在构建时通过 ldflags 注入：
 // -ldflags="-X 'opennofrp-windowsdesktop/internal/core/version.Version=v1.0.0' -X 'opennofrp-windowsdesktop/internal/core/version.Commit=$(git rev-parse --short HEAD)'"
 var (
-	Version   = "v0.1.1"
+	Version   = "v0.1.2"
 	Commit    = "dev"
 	BuildDate = "unknown"
 )
