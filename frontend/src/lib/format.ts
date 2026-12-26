@@ -63,26 +63,76 @@ export function formatCountdown(
   };
 }
 
-export function formatRemoteEndpoint(rule: RuleView): string {
-  const portRange =
-    rule.remote_port_end && rule.remote_port_end > rule.remote_port
-      ? `${rule.remote_port}-${rule.remote_port_end}`
-      : `${rule.remote_port}`;
+export function formatRemoteEndpoint(rule: RuleView, serverAddr?: string): string {
+  const hasRange = Boolean(rule.remote_port_end && rule.remote_port_end > rule.remote_port);
+  const portRange = hasRange
+    ? `${rule.remote_port}-${rule.remote_port_end}`
+    : `${rule.remote_port}`;
+
+  const domainList = rule.domains
+    ? rule.domains
+        .split(',')
+        .map((d) => d.trim())
+        .filter(Boolean)
+    : [];
+
+  if (domainList.length > 0) {
+    const firstDomain = domainList[0];
+    const extraCount = domainList.length - 1;
+    const suffix = extraCount > 0 ? ` +${extraCount}` : '';
+    const path = rule.path_prefix && rule.path_prefix !== '/' ? rule.path_prefix : '';
+    const proto = (rule.protocol || '').toLowerCase();
+    const isDefaultWebPort =
+      !hasRange &&
+      (proto === 'http' || proto === 'https') &&
+      (rule.remote_port === 80 || rule.remote_port === 443);
+    const portPart = isDefaultWebPort ? '' : `:${portRange}`;
+    return `${firstDomain}${portPart}${path}${suffix}`;
+  }
+
+  const host = serverAddr?.trim().replace(/:\d+$/, '');
+  return host ? `${host}:${portRange}` : `:${portRange}`;
+}
+
+export function getRuleOpenURL(rule: RuleView, serverAddr?: string): string | null {
+  const proto = (rule.protocol || '').toLowerCase();
+  if (proto !== 'http' && proto !== 'https') return null;
+
   const firstDomain = rule.domains
     ?.split(',')
     .map((d) => d.trim())
-    .filter(Boolean)[0];
-  if (firstDomain) {
-    const extraCount =
-      (rule.domains
-        ?.split(',')
-        .map((d) => d.trim())
-        .filter(Boolean).length ?? 1) - 1;
-    const suffix = extraCount > 0 ? ` +${extraCount}` : '';
-    const path = rule.path_prefix && rule.path_prefix !== '/' ? rule.path_prefix : '';
-    return `${firstDomain}:${portRange}${path}${suffix}`;
+    .find(Boolean);
+  const host = firstDomain || serverAddr?.trim().replace(/:\d+$/, '') || '';
+  if (!host) return null;
+
+  const isHttps =
+    proto === 'https' ||
+    rule.remote_port === 443 ||
+    (Boolean(rule.tls_mode) && rule.tls_mode !== 'off');
+  const scheme = isHttps ? 'https' : 'http';
+  const defaultPort = isHttps ? 443 : 80;
+  const portPart =
+    rule.remote_port && rule.remote_port !== defaultPort ? `:${rule.remote_port}` : '';
+  const path =
+    rule.path_prefix && rule.path_prefix !== '/'
+      ? rule.path_prefix.startsWith('/')
+        ? rule.path_prefix
+        : `/${rule.path_prefix}`
+      : '';
+
+  return `${scheme}://${host}${portPart}${path}`;
+}
+
+export function normalizeLogLevel(
+  level: string | undefined | null,
+): 'debug' | 'info' | 'warn' | 'error' {
+  const norm = (level || '').trim().toLowerCase();
+  if (norm === 'debug' || norm === 'trace') return 'debug';
+  if (norm === 'warn' || norm === 'warning') return 'warn';
+  if (norm === 'error' || norm === 'err' || norm === 'fatal' || norm === 'panic') {
+    return 'error';
   }
-  return `:${portRange}`;
+  return 'info';
 }
 
 export function formatLocalEndpoint(rule: RuleView): string {

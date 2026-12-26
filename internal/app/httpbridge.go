@@ -2,16 +2,27 @@ package app
 
 import (
 	"bytes"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
+	"net/url"
 	"path"
 	"strings"
 	"time"
 )
+
+// HTTPBridgeOptions configures security and host allowlist settings for the HTTP+SSE bridge.
+type HTTPBridgeOptions struct {
+	AuthToken  string
+	AllowHosts []string
+}
 
 type httpBridgeRequest struct {
 	Args []json.RawMessage `json:"args"`
@@ -23,21 +34,94 @@ type httpBridgeResponse struct {
 	Error string `json:"error,omitempty"`
 }
 
-// NewHTTPBridge creates an http.Handler for dev/preview mode that exposes all 39
+// NewHTTPBridge creates an http.Handler for dev/preview mode that exposes all
 // *App methods under POST /api/desktop/{method}, streams live events at
 // GET /api/desktop/events (SSE), and serves embedded frontend assets with SPA fallback.
 func NewHTTPBridge(a *App, staticFS fs.FS) http.Handler {
+	return NewHTTPBridgeWithOptions(a, staticFS, HTTPBridgeOptions{})
+}
+
+// NewHTTPBridgeWithOptions creates an http.Handler with explicit auth token and host allowlist options.
+func NewHTTPBridgeWithOptions(a *App, staticFS fs.FS, opts HTTPBridgeOptions) http.Handler {
 	var fileServer http.Handler
 	if staticFS != nil {
 		fileServer = http.FileServer(http.FS(staticFS))
 	}
 
+	authToken := strings.TrimSpace(opts.AuthToken)
+	if authToken == "" {
+		b := make([]byte, 32)
+		_, _ = rand.Read(b)
+		authToken = hex.EncodeToString(b)
+	}
+
+	allowHosts := make(map[string]struct{}, len(opts.AllowHosts)+4)
+	for _, h := range []string{"127.0.0.1", "localhost", "::1"} {
+		allowHosts[h] = struct{}{}
+	}
+	for _, h := range opts.AllowHosts {
+		trimmed := strings.ToLower(strings.Trim(strings.TrimSpace(h), "[]"))
+		if trimmed != "" {
+			allowHosts[trimmed] = struct{}{}
+		}
+	}
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqHost := extractHostOnly(r.Host)
+		if reqHost == "" {
+			writeBridgeJSON(w, http.StatusForbidden, httpBridgeResponse{
+				OK:    false,
+				Error: "forbidden: invalid Host header",
+			})
+			return
+		}
+		if _, ok := allowHosts[strings.ToLower(reqHost)]; !ok {
+			writeBridgeJSON(w, http.StatusForbidden, httpBridgeResponse{
+				OK:    false,
+				Error: "forbidden: Host not allowed",
+			})
+			return
+		}
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || !strings.EqualFold(strings.Trim(u.Hostname(), "[]"), reqHost) {
+				writeBridgeJSON(w, http.StatusForbidden, httpBridgeResponse{
+					OK:    false,
+					Error: "forbidden: Origin mismatch",
+				})
+				return
+			}
+		}
+
 		if r.URL.Path == "/api/desktop/events" {
+			if !checkBridgeToken(extractBridgeToken(r, true), authToken) {
+				writeBridgeJSON(w, http.StatusForbidden, httpBridgeResponse{
+					OK:    false,
+					Error: "forbidden: invalid or missing bridge token",
+				})
+				return
+			}
 			handleBridgeEvents(a, w, r)
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/desktop/") {
+			if r.Method == http.MethodPost {
+				ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+				if !strings.HasPrefix(ct, "application/json") {
+					writeBridgeJSON(w, http.StatusUnsupportedMediaType, httpBridgeResponse{
+						OK:    false,
+						Error: "Content-Type must be application/json",
+					})
+					return
+				}
+				if !checkBridgeToken(extractBridgeToken(r, false), authToken) {
+					writeBridgeJSON(w, http.StatusForbidden, httpBridgeResponse{
+						OK:    false,
+						Error: "forbidden: invalid or missing bridge token",
+					})
+					return
+				}
+			}
 			method := strings.TrimPrefix(r.URL.Path, "/api/desktop/")
 			method = strings.Trim(method, "/")
 			handleBridgeInvoke(a, method, w, r)
@@ -50,8 +134,41 @@ func NewHTTPBridge(a *App, staticFS fs.FS) http.Handler {
 			})
 			return
 		}
-		serveSPAStatic(staticFS, fileServer, w, r)
+		serveSPAStatic(staticFS, fileServer, authToken, w, r)
 	})
+}
+
+func extractHostOnly(hostport string) string {
+	hostport = strings.TrimSpace(hostport)
+	if hostport == "" {
+		return ""
+	}
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		return strings.Trim(h, "[]")
+	}
+	return strings.Trim(hostport, "[]")
+}
+
+func extractBridgeToken(r *http.Request, allowQuery bool) string {
+	if tok := strings.TrimSpace(r.Header.Get("X-OpenNoFrp-Token")); tok != "" {
+		return tok
+	}
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	if allowQuery {
+		if tok := strings.TrimSpace(r.URL.Query().Get("token")); tok != "" {
+			return tok
+		}
+	}
+	return ""
+}
+
+func checkBridgeToken(provided, expected string) bool {
+	if provided == "" || expected == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
 }
 
 func handleBridgeEvents(a *App, w http.ResponseWriter, r *http.Request) {
@@ -171,7 +288,7 @@ func decodeBridgeArg[T any](args []json.RawMessage, idx int, required bool) (T, 
 	raw := bytes.TrimSpace(args[idx])
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
 		if required {
-			return zero, nil
+			return zero, fmt.Errorf("missing required argument at index %d", idx)
 		}
 		return zero, nil
 	}
@@ -305,6 +422,17 @@ func dispatchAppMethod(a *App, method string, args []json.RawMessage) (any, bool
 		}
 		res, err := a.AddVPNBookmark(leaseID, bm)
 		return res, false, err
+	case "DeleteVPNBookmark":
+		leaseID, err := decodeBridgeArg[string](args, 0, true)
+		if err != nil {
+			return nil, true, err
+		}
+		port, err := decodeBridgeArg[int](args, 1, true)
+		if err != nil {
+			return nil, true, err
+		}
+		res, err := a.DeleteVPNBookmark(leaseID, port)
+		return res, false, err
 	case "ConnectVPN":
 		leaseID, err := decodeBridgeArg[string](args, 0, true)
 		if err != nil {
@@ -336,6 +464,17 @@ func dispatchAppMethod(a *App, method string, args []json.RawMessage) (any, bool
 	case "RunEnvDiagnostics":
 		res, err := a.RunEnvDiagnostics()
 		return res, false, err
+	case "TestLocalPort":
+		host, err := decodeBridgeArg[string](args, 0, false)
+		if err != nil {
+			return nil, true, err
+		}
+		port, err := decodeBridgeArg[int](args, 1, true)
+		if err != nil {
+			return nil, true, err
+		}
+		res, err := a.TestLocalPort(host, port)
+		return res, false, err
 	case "ServiceAction":
 		action, err := decodeBridgeArg[string](args, 0, true)
 		if err != nil {
@@ -353,6 +492,41 @@ func dispatchAppMethod(a *App, method string, args []json.RawMessage) (any, bool
 		return res, false, err
 	case "OpenDataDir":
 		return nil, false, a.OpenDataDir()
+	case "GetDataDirInfo":
+		return a.GetDataDirInfo(), false, nil
+	case "SetCustomDataDir":
+		dir, err := decodeBridgeArg[string](args, 0, false)
+		if err != nil {
+			return nil, true, err
+		}
+		res, err := a.SetCustomDataDir(dir)
+		return res, false, err
+	case "SelectDirectory":
+		title, err := decodeBridgeArg[string](args, 0, false)
+		if err != nil {
+			return nil, true, err
+		}
+		defaultDir, err := decodeBridgeArg[string](args, 1, false)
+		if err != nil {
+			return nil, true, err
+		}
+		res, err := a.SelectDirectory(title, defaultDir)
+		return res, false, err
+	case "SaveTextFile":
+		title, err := decodeBridgeArg[string](args, 0, false)
+		if err != nil {
+			return nil, true, err
+		}
+		defaultFilename, err := decodeBridgeArg[string](args, 1, false)
+		if err != nil {
+			return nil, true, err
+		}
+		content, err := decodeBridgeArg[string](args, 2, false)
+		if err != nil {
+			return nil, true, err
+		}
+		res, err := a.SaveTextFile(title, defaultFilename, content)
+		return res, false, err
 	case "OpenExternalURL":
 		rawURL, err := decodeBridgeArg[string](args, 0, true)
 		if err != nil {
@@ -366,6 +540,8 @@ func dispatchAppMethod(a *App, method string, args []json.RawMessage) (any, bool
 	case "ApplyUpdate":
 		res, err := a.ApplyUpdate()
 		return res, false, err
+	case "RollbackUpdate":
+		return nil, false, a.RollbackUpdate()
 
 	case "PanelTestConnection":
 		panelURL, err := decodeBridgeArg[string](args, 0, true)
@@ -428,7 +604,7 @@ func dispatchAppMethod(a *App, method string, args []json.RawMessage) (any, bool
 	}
 }
 
-func serveSPAStatic(staticFS fs.FS, fileServer http.Handler, w http.ResponseWriter, r *http.Request) {
+func serveSPAStatic(staticFS fs.FS, fileServer http.Handler, authToken string, w http.ResponseWriter, r *http.Request) {
 	if staticFS == nil || fileServer == nil {
 		http.NotFound(w, r)
 		return
@@ -440,7 +616,7 @@ func serveSPAStatic(staticFS fs.FS, fileServer http.Handler, w http.ResponseWrit
 
 	cleaned := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
 	if cleaned == "" || cleaned == "." {
-		serveIndexHTML(staticFS, w, r)
+		serveIndexHTML(staticFS, authToken, w, r)
 		return
 	}
 
@@ -454,14 +630,27 @@ func serveSPAStatic(staticFS fs.FS, fileServer http.Handler, w http.ResponseWrit
 		return
 	}
 
-	serveIndexHTML(staticFS, w, r)
+	serveIndexHTML(staticFS, authToken, w, r)
 }
 
-func serveIndexHTML(staticFS fs.FS, w http.ResponseWriter, r *http.Request) {
+func serveIndexHTML(staticFS fs.FS, authToken string, w http.ResponseWriter, r *http.Request) {
 	raw, err := fs.ReadFile(staticFS, "index.html")
 	if err != nil {
 		http.NotFound(w, r)
 		return
+	}
+	if authToken != "" {
+		tokJSON, _ := json.Marshal(authToken)
+		script := []byte(fmt.Sprintf(`<script>window.__OPENNOFRP_BRIDGE_TOKEN__=%s;</script>`, tokJSON))
+		if idx := bytes.Index(bytes.ToLower(raw), []byte("</head>")); idx >= 0 {
+			injected := make([]byte, 0, len(raw)+len(script))
+			injected = append(injected, raw[:idx]...)
+			injected = append(injected, script...)
+			injected = append(injected, raw[idx:]...)
+			raw = injected
+		} else {
+			raw = append(script, raw...)
+		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)

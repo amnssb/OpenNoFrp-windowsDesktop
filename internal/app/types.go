@@ -67,17 +67,25 @@ type ProfileUpdateRequest struct {
 	StateDir         string `json:"state_dir,omitempty"`
 	PanelURL         string `json:"panel_url,omitempty"`
 	PanelAPIToken    string `json:"panel_api_token,omitempty"`
+	ClearPanel       bool   `json:"clear_panel,omitempty"`
 }
 
 // DesktopPreferences stores UI and startup preferences.
 type DesktopPreferences struct {
-	Theme          string `json:"theme"`            // "system", "dark", "light"
-	Density        string `json:"density"`          // "comfortable", "compact"
-	AutoStartTray  bool   `json:"auto_start_tray"`  // HKCU Run auto-start
-	CloseToTray    bool   `json:"close_to_tray"`    // hide window on close
-	ActiveProfile  string `json:"active_profile"`
-	PreferredMode  string `json:"preferred_mode"`   // "auto", "service", "portable"
-	WintunVerbose  bool   `json:"wintun_verbose"`
+	Theme           string `json:"theme"`            // "system", "dark", "light"
+	Density         string `json:"density"`          // "comfortable", "compact"
+	AutoStartTray   bool   `json:"auto_start_tray"`  // HKCU Run auto-start
+	CloseToTray     bool   `json:"close_to_tray"`    // hide window on close
+	ActiveProfile   string `json:"active_profile"`
+	PreferredMode   string `json:"preferred_mode"`   // "auto", "service", "portable"
+	WintunVerbose   bool   `json:"wintun_verbose"`
+	Language        string `json:"language,omitempty"`
+	FontSize        string `json:"font_size,omitempty"`
+	WindowWidth     int    `json:"window_width,omitempty"`
+	WindowHeight    int    `json:"window_height,omitempty"`
+	WindowX         int    `json:"window_x,omitempty"`
+	WindowY         int    `json:"window_y,omitempty"`
+	WindowMaximised bool   `json:"window_maximised,omitempty"`
 }
 
 // TrafficSample is one per-second throughput datapoint.
@@ -145,6 +153,14 @@ type RuleView struct {
 	Domains          string                   `json:"domains,omitempty"`
 	PathPrefix       string                   `json:"path_prefix,omitempty"`
 	TLSMode          string                   `json:"tls_mode,omitempty"`
+	RedirectHTTPS    bool                     `json:"redirect_https"`
+	StripPrefix      bool                     `json:"strip_prefix"`
+	HostRewrite      string                   `json:"host_rewrite"`
+	GuardAllow       string                   `json:"guard_allow"`
+	GuardDeny        string                   `json:"guard_deny"`
+	MaxConnsPerIP    int                      `json:"max_conns_per_ip"`
+	ConnRatePerMin   int                      `json:"conn_rate_per_min"`
+	BandwidthKBps    int                      `json:"bandwidth_kbps"`
 	PreserveSourceIP bool                     `json:"preserve_source_ip"`
 	ProxyProtocol    int                      `json:"proxy_protocol,omitempty"`
 	Enabled          bool                     `json:"enabled"`
@@ -269,9 +285,24 @@ type UpdateCheckInfo struct {
 	CurrentVersion string `json:"current_version"`
 	LatestVersion  string `json:"latest_version"`
 	HasUpdate      bool   `json:"has_update"`
+	HasRollback    bool   `json:"has_rollback"`
 	ReleaseURL     string `json:"release_url,omitempty"`
 	Notes          string `json:"notes,omitempty"`
 	Error          string `json:"error,omitempty"`
+}
+
+// DataDirInfo describes the active desktop data directory and portable mode state.
+type DataDirInfo struct {
+	DataDir    string `json:"data_dir"`
+	IsPortable bool   `json:"is_portable"`
+	ConfigDir  string `json:"config_dir"`
+}
+
+// LocalPortTestResult reports the outcome of a local TCP port reachability probe.
+type LocalPortTestResult struct {
+	Reachable bool   `json:"reachable"`
+	LatencyMs int64  `json:"latency_ms"`
+	Error     string `json:"error,omitempty"`
 }
 
 // EventEnvelope is emitted over Wails events and SSE to keep the UI live.

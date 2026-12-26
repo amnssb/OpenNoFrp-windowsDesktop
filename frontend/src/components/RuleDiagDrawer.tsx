@@ -1,15 +1,19 @@
-import { useEffect } from 'react';
+import { useEffect, useId, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
   CheckCircle2,
   FileSearch,
   Info,
+  Loader2,
+  PlugZap,
   RefreshCw,
   X,
 } from 'lucide-react';
-import type { RuleView } from '../types';
+import type { LocalPortTestResult, RuleView } from '../types';
+import { desktopAPI } from '../lib/bridge';
 import {
+  extractErrorMessage,
   formatBytes,
   formatLocalEndpoint,
   formatRemoteEndpoint,
@@ -19,6 +23,7 @@ import {
 interface RuleDiagDrawerProps {
   rule: RuleView | null;
   refreshing: boolean;
+  isRemoteNode?: boolean;
   onClose: () => void;
   onRefresh: () => void;
   onInspectLogs: (keyword: string) => void;
@@ -27,10 +32,20 @@ interface RuleDiagDrawerProps {
 export function RuleDiagDrawer({
   rule,
   refreshing,
+  isRemoteNode = false,
   onClose,
   onRefresh,
   onInspectLogs,
 }: RuleDiagDrawerProps) {
+  const titleId = useId();
+  const [testingPort, setTestingPort] = useState(false);
+  const [portTestResult, setPortTestResult] = useState<LocalPortTestResult | null>(null);
+
+  useEffect(() => {
+    setPortTestResult(null);
+    setTestingPort(false);
+  }, [rule?.id]);
+
   useEffect(() => {
     if (!rule) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -41,6 +56,26 @@ export function RuleDiagDrawer({
   }, [rule, onClose]);
 
   if (!rule) return null;
+
+  const handleTestPort = async () => {
+    setTestingPort(true);
+    setPortTestResult(null);
+    try {
+      const res = await desktopAPI.TestLocalPort(
+        rule.local_ip || '127.0.0.1',
+        rule.local_port,
+      );
+      setPortTestResult(res);
+    } catch (err) {
+      setPortTestResult({
+        reachable: false,
+        latency_ms: 0,
+        error: extractErrorMessage(err),
+      });
+    } finally {
+      setTestingPort(false);
+    }
+  };
 
   const diag = rule.diagnostic;
   const meta = healthMeta(diag?.health);
@@ -62,6 +97,9 @@ export function RuleDiagDrawer({
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
         className="w-full max-w-md h-full bg-[var(--card)] border-l border-[var(--card-border)] p-5 flex flex-col justify-between overflow-y-auto shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
@@ -71,7 +109,9 @@ export function RuleDiagDrawer({
               <div className="text-xs text-[var(--muted-foreground)]">
                 本机源 IP 实时诊断
               </div>
-              <h3 className="text-base font-semibold mt-0.5 truncate">{rule.name}</h3>
+              <h3 id={titleId} className="text-base font-semibold mt-0.5 truncate">
+                {rule.name}
+              </h3>
               <div className="mono text-xs text-[var(--muted-foreground)] mt-1 flex items-center gap-1.5 flex-wrap">
                 <span className="uppercase pill-primary px-1.5 py-0.5 rounded text-[11px]">
                   {rule.protocol}
@@ -199,6 +239,48 @@ export function RuleDiagDrawer({
             </div>
           </div>
 
+          {/* Local port connectivity test */}
+          {!isRemoteNode && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-[var(--muted-foreground)]">
+                  本机端口连通性测试
+                </span>
+                <button
+                  type="button"
+                  disabled={testingPort}
+                  onClick={() => void handleTestPort()}
+                  className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-lg btn-secondary cursor-pointer disabled:opacity-60"
+                >
+                  {testingPort ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <PlugZap className="w-3 h-3" />
+                  )}
+                  <span>{testingPort ? '测试中...' : '测试本机端口连通性'}</span>
+                </button>
+              </div>
+              {portTestResult && (
+                <div
+                  className={`rounded-lg p-2.5 text-xs flex items-center justify-between gap-2 ${
+                    portTestResult.reachable ? 'pill-success' : 'pill-error'
+                  }`}
+                >
+                  <span className="font-medium">
+                    {portTestResult.reachable
+                      ? `本机 ${rule.local_ip || '127.0.0.1'}:${rule.local_port} 可达`
+                      : `连接失败：${portTestResult.error || '端口未响应'}`}
+                  </span>
+                  {portTestResult.reachable && (
+                    <span className="mono text-[11px] shrink-0">
+                      {portTestResult.latency_ms} ms
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Actionable fixes */}
           <div className="space-y-2">
             <div className="text-xs font-medium text-[var(--muted-foreground)]">
@@ -237,12 +319,15 @@ export function RuleDiagDrawer({
           </button>
           <button
             type="button"
-            disabled={refreshing}
+            disabled={refreshing || isRemoteNode}
             onClick={onRefresh}
+            title={isRemoteNode ? '远程节点规则不支持本机端口探测' : undefined}
             className="inline-flex items-center gap-1.5 text-xs px-4 py-2 rounded-lg btn-primary font-medium cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-            <span>{refreshing ? '探测中...' : '重新探测'}</span>
+            <span>
+              {isRemoteNode ? '远程节点不支持探测' : refreshing ? '探测中...' : '重新探测'}
+            </span>
           </button>
         </div>
       </div>

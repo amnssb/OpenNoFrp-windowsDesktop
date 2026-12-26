@@ -8,10 +8,13 @@ package config
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
+	"syscall"
+	"time"
 
 	"github.com/BurntSushi/toml"
 
@@ -165,13 +168,41 @@ func writePrivateFile(path string, data []byte) error {
 	if err := winsec.RestrictFile(tmpPath); err != nil {
 		return fmt.Errorf("config: restrict temp file %s: %w", tmpPath, err)
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := renameWithRetry(tmpPath, path); err != nil {
 		return err
 	}
 	if err := winsec.RestrictFile(path); err != nil {
 		return fmt.Errorf("config: restrict file %s: %w", path, err)
 	}
 	return nil
+}
+
+func renameWithRetry(oldpath, newpath string) error {
+	const maxAttempts = 5
+	var err error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		err = os.Rename(oldpath, newpath)
+		if err == nil {
+			return nil
+		}
+		if !isRetryableRenameErr(err) || attempt == maxAttempts-1 {
+			return err
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return err
+}
+
+func isRetryableRenameErr(err error) bool {
+	if errors.Is(err, os.ErrPermission) {
+		return true
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		// Windows: ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+		return errno == 5 || errno == 32 || errno == 33
+	}
+	return false
 }
 
 // Load 从给定路径读取并校验 Config。
@@ -258,8 +289,5 @@ func WriteExampleConfig(path string) error {
 	if _, err := os.Stat(path); err == nil {
 		return fmt.Errorf("config: %s already exists, refusing to overwrite", path)
 	}
-	if err := os.WriteFile(path, []byte(ExampleTOML()), 0o600); err != nil {
-		return err
-	}
-	return winsec.RestrictFile(path)
+	return writePrivateFile(path, []byte(ExampleTOML()))
 }

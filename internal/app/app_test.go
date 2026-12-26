@@ -616,7 +616,10 @@ func TestHTTPBridge_DispatchSSEAndSPA(t *testing.T) {
 		"index.html":    {Data: []byte("<!doctype html><html><body>OpenNoFrp SPA</body></html>")},
 		"assets/app.js": {Data: []byte("console.log('opennofrp');")},
 	}
-	srv := httptest.NewServer(NewHTTPBridge(application, staticFS))
+	const bridgeToken = "test-bridge-token-123"
+	srv := httptest.NewServer(NewHTTPBridgeWithOptions(application, staticFS, HTTPBridgeOptions{
+		AuthToken: bridgeToken,
+	}))
 	defer srv.Close()
 
 	callBridge := func(method string, args ...any) (int, httpBridgeResponse) {
@@ -626,7 +629,13 @@ func TestHTTPBridge_DispatchSSEAndSPA(t *testing.T) {
 		} else {
 			body = []byte("{}")
 		}
-		resp, err := srv.Client().Post(srv.URL+"/api/desktop/"+method, "application/json", bytes.NewReader(body))
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/api/desktop/"+method, bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("new req %s: %v", method, err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-OpenNoFrp-Token", bridgeToken)
+		resp, err := srv.Client().Do(req)
 		if err != nil {
 			t.Fatalf("POST %s: %v", method, err)
 		}
@@ -636,6 +645,16 @@ func TestHTTPBridge_DispatchSSEAndSPA(t *testing.T) {
 			t.Fatalf("decode %s response: %v", method, err)
 		}
 		return resp.StatusCode, env
+	}
+
+	// Missing token must be rejected with 403.
+	noTokResp, err := srv.Client().Post(srv.URL+"/api/desktop/GetOverview", "application/json", bytes.NewReader([]byte("{}")))
+	if err != nil {
+		t.Fatalf("POST without token: %v", err)
+	}
+	_ = noTokResp.Body.Close()
+	if noTokResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 without token, got %d", noTokResp.StatusCode)
 	}
 
 	// 1. GetOverview (0 args).
@@ -679,7 +698,7 @@ func TestHTTPBridge_DispatchSSEAndSPA(t *testing.T) {
 	// 5. SSE stream at /api/desktop/events delivers live log events.
 	sseCtx, cancelSSE := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancelSSE()
-	sseReq, err := http.NewRequestWithContext(sseCtx, http.MethodGet, srv.URL+"/api/desktop/events", nil)
+	sseReq, err := http.NewRequestWithContext(sseCtx, http.MethodGet, srv.URL+"/api/desktop/events?token="+bridgeToken, nil)
 	if err != nil {
 		t.Fatalf("new SSE req: %v", err)
 	}
@@ -734,7 +753,7 @@ func TestHTTPBridge_DispatchSSEAndSPA(t *testing.T) {
 	}
 }
 
-func TestApp_All39BridgeMethodsBound(t *testing.T) {
+func TestApp_AllBridgeMethodsBound(t *testing.T) {
 	expected := map[string]int{
 		"GetOverview":            0,
 		"GetRules":               0,
@@ -757,17 +776,24 @@ func TestApp_All39BridgeMethodsBound(t *testing.T) {
 		"DeleteVPNLease":         1,
 		"UpdateVPNLeaseHosts":    2,
 		"AddVPNBookmark":         2,
+		"DeleteVPNBookmark":      2,
 		"ConnectVPN":             2,
 		"DisconnectVPN":          0,
 		"GetLogs":                1,
 		"ClearLogs":              0,
 		"ExportRedactedLogs":     0,
 		"RunEnvDiagnostics":      0,
+		"TestLocalPort":          2,
 		"ServiceAction":          3,
 		"OpenDataDir":            0,
+		"GetDataDirInfo":         0,
+		"SetCustomDataDir":       1,
+		"SelectDirectory":        2,
+		"SaveTextFile":           3,
 		"OpenExternalURL":        1,
 		"CheckUpdate":            0,
 		"ApplyUpdate":            0,
+		"RollbackUpdate":         0,
 		"PanelTestConnection":    2,
 		"PanelListClients":       0,
 		"PanelListRules":         1,
@@ -776,8 +802,8 @@ func TestApp_All39BridgeMethodsBound(t *testing.T) {
 		"PanelSetRuleEnabled":    2,
 		"PanelDeleteRule":        1,
 	}
-	if len(expected) != 39 {
-		t.Fatalf("expected map size = %d, want 39", len(expected))
+	if len(expected) != 46 {
+		t.Fatalf("expected map size = %d, want 46", len(expected))
 	}
 
 	appType := reflect.TypeOf((*App)(nil))

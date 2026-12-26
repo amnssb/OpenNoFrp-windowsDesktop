@@ -22,6 +22,8 @@ param(
     [string]$OutDir = 'dist',
     [switch]$SkipFrontend,
     [switch]$SkipInstaller,
+    [switch]$RequireInstaller,
+    [switch]$SkipWinRes,
     [switch]$SkipZip
 )
 
@@ -76,6 +78,16 @@ function ConvertTo-FourPartVersion {
         $nums.Add(0)
     }
     return '{0}.{1}.{2}.{3}' -f $nums[0], $nums[1], $nums[2], $nums[3]
+}
+
+function Write-Utf8LfFile {
+    param(
+        [string]$Path,
+        [string]$Content
+    )
+    $lfContent = $Content -replace "`r`n", "`n"
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($Path, $lfContent, $utf8NoBom)
 }
 
 function Find-MakensisPath {
@@ -170,8 +182,17 @@ if (-not $SkipFrontend) {
 
 $TargetArchs = if ($Arch -eq 'all') { @('amd64', 'arm64') } else { @($Arch) }
 $Makensis = if (-not $SkipInstaller) { Find-MakensisPath } else { $null }
+if ($RequireInstaller -and $SkipInstaller) {
+    throw "-RequireInstaller cannot be combined with -SkipInstaller."
+}
 if (-not $SkipInstaller -and [string]::IsNullOrWhiteSpace($Makensis)) {
+    if ($RequireInstaller) {
+        throw "makensis.exe not found on PATH or standard NSIS directories (-RequireInstaller was specified)."
+    }
     Write-WarnLine "makensis.exe not found on PATH or standard NSIS directories; skipping NSIS installer build."
+}
+if ($RequireInstaller -and -not (Test-Path -LiteralPath $NsisScript -PathType Leaf)) {
+    throw "NSIS script not found: $NsisScript"
 }
 
 $ProducedFiles = New-Object System.Collections.Generic.List[string]
@@ -185,8 +206,35 @@ $LdFlags = @(
     "-X opennofrp-windowsdesktop/internal/core/version.BuildDate=$BuildDate"
 ) -join ' '
 
+$WinResDir = Join-Path $RepoRoot 'cmd\opennofrp-desktop'
+$WinResConfig = 'build/windows/winres/winres.json'
+$WinResOutPrefix = 'cmd/opennofrp-desktop/rsrc'
+
 Push-Location $RepoRoot
 try {
+    if (-not $SkipWinRes) {
+        $WinResCmd = Get-Command 'go-winres' -ErrorAction SilentlyContinue
+        Write-Step "Generating Windows PE resources (.syso) via go-winres"
+        if ($null -ne $WinResCmd) {
+            & $WinResCmd.Source make `
+                --in $WinResConfig `
+                --out $WinResOutPrefix `
+                --arch 'amd64,arm64' `
+                --product-version $CleanVersion `
+                --file-version $Version4
+        } else {
+            & go run github.com/tc-hib/go-winres@v0.3.3 make `
+                --in $WinResConfig `
+                --out $WinResOutPrefix `
+                --arch 'amd64,arm64' `
+                --product-version $CleanVersion `
+                --file-version $Version4
+        }
+        if ($LASTEXITCODE -ne 0) {
+            throw "go-winres failed with exit code $LASTEXITCODE"
+        }
+    }
+
     foreach ($TargetArch in $TargetArchs) {
         $BinName = "opennofrp-desktop-windows-$TargetArch.exe"
         $BinPath = Join-Path $OutPath $BinName
@@ -226,8 +274,15 @@ try {
 OpenNoFrp Desktop $VersionTag (windows/$TargetArch Portable)
 ============================================================
 
+True Portable Mode (Zero C: Writes):
+- This archive includes an empty `portable.flag` file beside opennofrp-desktop.exe.
+- When `portable.flag` is present, all configs, profiles, credentials, state, and
+  logs are stored in a local `data\` folder next to opennofrp-desktop.exe, with
+  zero writes to the C: drive (%AppData% / %ProgramData%).
+
 Quick Start:
-1. Run opennofrp-desktop.exe directly (standard user privileges).
+1. Extract this archive to any folder (e.g. D:\Apps\OpenNoFrp) and run
+   opennofrp-desktop.exe directly (standard user privileges).
 2. For transparent source-IP preservation (Wintun + gVisor) and background
    daemon operation, install the Windows SCM service from the in-app Services
    view, or run in an Administrator PowerShell:
@@ -242,7 +297,8 @@ Quick Start:
 Third-Party Notice:
 This package embeds WireGuard LLC's Wintun driver binaries. See WINTUN-LICENSE.txt.
 "@
-                Set-Content -LiteralPath (Join-Path $StageDir 'PORTABLE-README.txt') -Value $PortableNotes -Encoding UTF8
+                Write-Utf8LfFile -Path (Join-Path $StageDir 'PORTABLE-README.txt') -Content $PortableNotes
+                Write-Utf8LfFile -Path (Join-Path $StageDir 'portable.flag') -Content ''
 
                 if (Test-Path -LiteralPath $ZipPath) {
                     Remove-Item -LiteralPath $ZipPath -Force
@@ -292,9 +348,11 @@ This package embeds WireGuard LLC's Wintun driver binaries. See WINTUN-LICENSE.t
             $Lines.Add("$Hash  $Leaf")
         }
     }
-    Set-Content -LiteralPath $ChecksumsPath -Value $Lines -Encoding ASCII
+    $ChecksumsContent = if ($Lines.Count -gt 0) { ($Lines -join "`n") + "`n" } else { '' }
+    Write-Utf8LfFile -Path $ChecksumsPath -Content $ChecksumsContent
     Write-Step "Wrote checksums to $ChecksumsPath"
 } finally {
+    Get-ChildItem -LiteralPath $WinResDir -Filter 'rsrc_*.syso' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
     Pop-Location
 }
 

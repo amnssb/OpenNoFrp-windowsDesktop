@@ -1,11 +1,14 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownToLine,
   CheckCircle2,
   ExternalLink,
+  FolderOpen,
+  HardDrive,
   Loader2,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Server,
   ShieldCheck,
@@ -13,6 +16,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type {
+  DataDirInfo,
   DensityPreference,
   DesktopPreferences,
   OverviewStatus,
@@ -25,6 +29,7 @@ import type {
 } from '../types';
 import { desktopAPI } from '../lib/bridge';
 import { extractErrorMessage } from '../lib/format';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 
 interface SettingsPageProps {
   profiles: Profile[];
@@ -35,9 +40,64 @@ interface SettingsPageProps {
   checkingUpdate: boolean;
   onProfilesReload: () => Promise<void>;
   onSwitchProfile: (id: string) => Promise<void>;
+  onReconnectTunnel: () => Promise<void>;
   onSavePreferences: (next: DesktopPreferences) => Promise<void>;
   onCheckUpdate: () => Promise<void>;
   onNotify: (kind: 'success' | 'error' | 'info' | 'warning', message: string) => void;
+}
+
+interface FormSnapshot {
+  name: string;
+  serverAddr: string;
+  serverPort: string;
+  token: string;
+  fingerprint: string;
+  strictSourceIP: boolean;
+  heartbeatSeconds: string;
+  reconnectMinSec: string;
+  reconnectMaxSec: string;
+  logLevel: string;
+  configPath: string;
+  stateDir: string;
+  panelURL: string;
+  panelAPIToken: string;
+}
+
+function snapshotFromProfile(p: Profile | null): FormSnapshot {
+  if (!p) {
+    return {
+      name: '',
+      serverAddr: '',
+      serverPort: '17000',
+      token: '',
+      fingerprint: '',
+      strictSourceIP: false,
+      heartbeatSeconds: '25',
+      reconnectMinSec: '1',
+      reconnectMaxSec: '30',
+      logLevel: 'info',
+      configPath: '',
+      stateDir: '',
+      panelURL: '',
+      panelAPIToken: '',
+    };
+  }
+  return {
+    name: p.name || '',
+    serverAddr: p.server_addr || '',
+    serverPort: String(p.server_port || 17000),
+    token: '',
+    fingerprint: p.fingerprint || '',
+    strictSourceIP: Boolean(p.strict_source_ip),
+    heartbeatSeconds: String(p.heartbeat_seconds || 25),
+    reconnectMinSec: String(p.reconnect_min_sec || 1),
+    reconnectMaxSec: String(p.reconnect_max_sec || 30),
+    logLevel: p.log_level || 'info',
+    configPath: p.config_path || '',
+    stateDir: p.state_dir || '',
+    panelURL: p.panel_url || '',
+    panelAPIToken: '',
+  };
 }
 
 export function SettingsPage({
@@ -49,6 +109,7 @@ export function SettingsPage({
   checkingUpdate,
   onProfilesReload,
   onSwitchProfile,
+  onReconnectTunnel,
   onSavePreferences,
   onCheckUpdate,
   onNotify,
@@ -73,14 +134,85 @@ export function SettingsPage({
   const [panelAPIToken, setPanelAPIToken] = useState('');
 
   const [savingProfile, setSavingProfile] = useState(false);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Profile | null>(null);
+  const [deletingProfile, setDeletingProfile] = useState(false);
   const [testingPanel, setTestingPanel] = useState(false);
   const [panelTestRes, setPanelTestRes] = useState<PanelTestResult | null>(null);
+
+  // Dirty-form tracking & pending navigation guard
+  const baselineRef = useRef<FormSnapshot>(snapshotFromProfile(null));
+  const lastLoadedKeyRef = useRef<string>('');
+  const [pendingNav, setPendingNav] = useState<
+    { type: 'new' } | { type: 'select'; profileId: string } | null
+  >(null);
+  const [promptReconnectOpen, setPromptReconnectOpen] = useState(false);
+
+  // Data directory & portable mode
+  const [dataDirInfo, setDataDirInfo] = useState<DataDirInfo | null>(null);
+  const [changingDataDir, setChangingDataDir] = useState(false);
+
+  // Update & rollback
+  const [confirmUpdateOpen, setConfirmUpdateOpen] = useState(false);
   const [applyingUpdate, setApplyingUpdate] = useState(false);
+  const [rollingBack, setRollingBack] = useState(false);
 
   const selectedProfile = creatingNew
     ? null
     : profiles.find((p) => p.id === selectedId) ?? profiles[0] ?? null;
+
+  const isDirty = useMemo(() => {
+    const b = baselineRef.current;
+    return (
+      name !== b.name ||
+      serverAddr !== b.serverAddr ||
+      serverPort !== b.serverPort ||
+      token !== b.token ||
+      fingerprint !== b.fingerprint ||
+      strictSourceIP !== b.strictSourceIP ||
+      heartbeatSeconds !== b.heartbeatSeconds ||
+      reconnectMinSec !== b.reconnectMinSec ||
+      reconnectMaxSec !== b.reconnectMaxSec ||
+      logLevel !== b.logLevel ||
+      configPath !== b.configPath ||
+      stateDir !== b.stateDir ||
+      panelURL !== b.panelURL ||
+      panelAPIToken !== b.panelAPIToken
+    );
+  }, [
+    name,
+    serverAddr,
+    serverPort,
+    token,
+    fingerprint,
+    strictSourceIP,
+    heartbeatSeconds,
+    reconnectMinSec,
+    reconnectMaxSec,
+    logLevel,
+    configPath,
+    stateDir,
+    panelURL,
+    panelAPIToken,
+  ]);
+
+  const applySnapshot = useCallback((snap: FormSnapshot) => {
+    baselineRef.current = snap;
+    setName(snap.name);
+    setServerAddr(snap.serverAddr);
+    setServerPort(snap.serverPort);
+    setToken(snap.token);
+    setFingerprint(snap.fingerprint);
+    setStrictSourceIP(snap.strictSourceIP);
+    setHeartbeatSeconds(snap.heartbeatSeconds);
+    setReconnectMinSec(snap.reconnectMinSec);
+    setReconnectMaxSec(snap.reconnectMaxSec);
+    setLogLevel(snap.logLevel);
+    setConfigPath(snap.configPath);
+    setStateDir(snap.stateDir);
+    setPanelURL(snap.panelURL);
+    setPanelAPIToken(snap.panelAPIToken);
+    setPanelTestRes(null);
+  }, []);
 
   useEffect(() => {
     if (!creatingNew && (!selectedId || !profiles.some((p) => p.id === selectedId))) {
@@ -88,52 +220,79 @@ export function SettingsPage({
     }
   }, [profiles, activeProfileId, selectedId, creatingNew]);
 
+  // Only populate form when selection target changes (do NOT overwrite dirty edits on background profiles reload)
   useEffect(() => {
-    setPanelTestRes(null);
-    if (creatingNew) {
-      setName('');
-      setServerAddr('');
-      setServerPort('17000');
-      setToken('');
-      setFingerprint('');
-      setStrictSourceIP(false);
-      setHeartbeatSeconds('25');
-      setReconnectMinSec('1');
-      setReconnectMaxSec('30');
-      setLogLevel('info');
-      setConfigPath('');
-      setStateDir('');
-      setPanelURL('');
-      setPanelAPIToken('');
+    const key = creatingNew ? '__new__' : selectedProfile?.id || '__empty__';
+    if (key === lastLoadedKeyRef.current) {
       return;
     }
-    if (selectedProfile) {
-      setName(selectedProfile.name || '');
-      setServerAddr(selectedProfile.server_addr || '');
-      setServerPort(String(selectedProfile.server_port || 17000));
-      setToken('');
-      setFingerprint(selectedProfile.fingerprint || '');
-      setStrictSourceIP(Boolean(selectedProfile.strict_source_ip));
-      setHeartbeatSeconds(String(selectedProfile.heartbeat_seconds || 25));
-      setReconnectMinSec(String(selectedProfile.reconnect_min_sec || 1));
-      setReconnectMaxSec(String(selectedProfile.reconnect_max_sec || 30));
-      setLogLevel(selectedProfile.log_level || 'info');
-      setConfigPath(selectedProfile.config_path || '');
-      setStateDir(selectedProfile.state_dir || '');
-      setPanelURL(selectedProfile.panel_url || '');
-      setPanelAPIToken('');
+    lastLoadedKeyRef.current = key;
+    applySnapshot(snapshotFromProfile(creatingNew ? null : selectedProfile));
+  }, [creatingNew, selectedProfile, applySnapshot]);
+
+  // Fetch DataDirInfo on mount
+  useEffect(() => {
+    let active = true;
+    void desktopAPI
+      .GetDataDirInfo()
+      .then((info) => {
+        if (active && info) setDataDirInfo(info);
+      })
+      .catch(() => {
+        // Ignore in preview without backend
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleRequestSelectProfile = (id: string) => {
+    if (!creatingNew && id === selectedProfile?.id) return;
+    if (isDirty) {
+      setPendingNav({ type: 'select', profileId: id });
+      return;
     }
-  }, [selectedProfile, creatingNew]);
+    setCreatingNew(false);
+    setSelectedId(id);
+  };
+
+  const handleRequestNewProfile = () => {
+    if (creatingNew) return;
+    if (isDirty) {
+      setPendingNav({ type: 'new' });
+      return;
+    }
+    setCreatingNew(true);
+  };
+
+  const handleDiscardAndNavigate = () => {
+    if (!pendingNav) return;
+    lastLoadedKeyRef.current = '';
+    if (pendingNav.type === 'new') {
+      setCreatingNew(true);
+    } else {
+      setCreatingNew(false);
+      setSelectedId(pendingNav.profileId);
+    }
+    setPendingNav(null);
+  };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     const portNum = Number(serverPort);
+    const minReconn = Math.max(1, Number(reconnectMinSec) || 1);
+    const maxReconn = Math.max(5, Number(reconnectMaxSec) || 30);
+
     if (!name.trim() || !serverAddr.trim()) {
       onNotify('warning', '请填写档案名称和服务器地址');
       return;
     }
     if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
       onNotify('warning', '控制端口必须在 1 ~ 65535 之间');
+      return;
+    }
+    if (minReconn > maxReconn) {
+      onNotify('warning', '最小重连间隔不能大于最大重连间隔');
       return;
     }
 
@@ -146,8 +305,8 @@ export function SettingsPage({
       fingerprint: fingerprint.trim(),
       strict_source_ip: strictSourceIP,
       heartbeat_seconds: Math.max(5, Number(heartbeatSeconds) || 25),
-      reconnect_min_sec: Math.max(1, Number(reconnectMinSec) || 1),
-      reconnect_max_sec: Math.max(5, Number(reconnectMaxSec) || 30),
+      reconnect_min_sec: minReconn,
+      reconnect_max_sec: maxReconn,
       log_level: logLevel || 'info',
       config_path: configPath.trim() || undefined,
       state_dir: stateDir.trim() || undefined,
@@ -159,11 +318,19 @@ export function SettingsPage({
     try {
       const saved = await desktopAPI.SaveProfile(req);
       await onProfilesReload();
+      lastLoadedKeyRef.current = saved.id;
       setCreatingNew(false);
       setSelectedId(saved.id);
-      setToken('');
-      setPanelAPIToken('');
+      applySnapshot(snapshotFromProfile(saved));
       onNotify('success', `已保存配置档案「${saved.name}」`);
+
+      const isTunnelActive =
+        overview?.tunnel_state === 'connected' ||
+        overview?.tunnel_state === 'connecting' ||
+        overview?.tunnel_state === 'reconnecting';
+      if (saved.id === activeProfileId && isTunnelActive) {
+        setPromptReconnectOpen(true);
+      }
     } catch (err) {
       onNotify('error', `保存配置失败: ${extractErrorMessage(err)}`);
     } finally {
@@ -171,14 +338,18 @@ export function SettingsPage({
     }
   };
 
-  const handleDeleteProfile = async (id: string) => {
+  const handleConfirmDeleteProfile = async () => {
+    if (!deleteTarget) return;
+    setDeletingProfile(true);
     try {
-      await desktopAPI.DeleteProfile(id);
-      setConfirmDeleteId(null);
+      await desktopAPI.DeleteProfile(deleteTarget.id);
+      setDeleteTarget(null);
       await onProfilesReload();
-      onNotify('info', '已删除配置档案');
+      onNotify('info', `已删除配置档案「${deleteTarget.name}」`);
     } catch (err) {
       onNotify('error', `删除配置档案失败: ${extractErrorMessage(err)}`);
+    } finally {
+      setDeletingProfile(false);
     }
   };
 
@@ -213,15 +384,62 @@ export function SettingsPage({
     await onSavePreferences(next);
   };
 
-  const handleApplyUpdate = async () => {
+  const handleOpenDataDir = async () => {
+    try {
+      await desktopAPI.OpenDataDir();
+    } catch (err) {
+      onNotify('error', `无法打开数据目录: ${extractErrorMessage(err)}`);
+    }
+  };
+
+  const handleChangeDataDir = async () => {
+    setChangingDataDir(true);
+    try {
+      const picked = await desktopAPI.SelectDirectory(
+        '选择新的数据目录（建议非 C 盘路径）',
+        dataDirInfo?.data_dir || '',
+      );
+      if (!picked) return;
+      const updated = await desktopAPI.SetCustomDataDir(picked);
+      setDataDirInfo(updated);
+      onNotify('success', `已更新数据目录为 ${updated.data_dir}`);
+    } catch (err) {
+      onNotify('error', `更改数据目录失败: ${extractErrorMessage(err)}`);
+    } finally {
+      setChangingDataDir(false);
+    }
+  };
+
+  const handleConfirmApplyUpdate = async () => {
     setApplyingUpdate(true);
     try {
       const msg = await desktopAPI.ApplyUpdate();
+      setConfirmUpdateOpen(false);
       onNotify('success', msg || '已触发版本更新流程');
     } catch (err) {
       onNotify('error', `应用更新失败: ${extractErrorMessage(err)}`);
     } finally {
       setApplyingUpdate(false);
+    }
+  };
+
+  const handleRollbackUpdate = async () => {
+    setRollingBack(true);
+    try {
+      await desktopAPI.RollbackUpdate();
+      onNotify('success', '已触发回滚至上一版本');
+    } catch (err) {
+      onNotify('error', `版本回滚失败: ${extractErrorMessage(err)}`);
+    } finally {
+      setRollingBack(false);
+    }
+  };
+
+  const handleOpenReleaseURL = async (url: string) => {
+    try {
+      await desktopAPI.OpenExternalURL(url);
+    } catch (err) {
+      onNotify('error', `无法打开发布说明: ${extractErrorMessage(err)}`);
     }
   };
 
@@ -245,7 +463,7 @@ export function SettingsPage({
           </div>
           <button
             type="button"
-            onClick={() => setCreatingNew(true)}
+            onClick={handleRequestNewProfile}
             className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg btn-primary font-medium cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
@@ -257,15 +475,11 @@ export function SettingsPage({
           {profiles.map((p) => {
             const isActive = p.id === activeProfileId;
             const isSelected = !creatingNew && selectedProfile?.id === p.id;
-            const confirmingDel = confirmDeleteId === p.id;
 
             return (
               <div
                 key={p.id}
-                onClick={() => {
-                  setCreatingNew(false);
-                  setSelectedId(p.id);
-                }}
+                onClick={() => handleRequestSelectProfile(p.id)}
                 className={`rounded-xl border p-3 cursor-pointer transition-colors space-y-2 ${
                   isSelected
                     ? 'border-[var(--primary)] bg-[var(--primary)]/5'
@@ -315,26 +529,15 @@ export function SettingsPage({
                       </button>
                     )}
                     {profiles.length > 1 && !isActive && (
-                      confirmingDel ? (
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteProfile(p.id)}
-                          onMouseLeave={() => setConfirmDeleteId(null)}
-                          className="px-2 py-0.5 rounded pill-error cursor-pointer"
-                        >
-                          确认
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(p.id)}
-                          className="p-1 rounded text-[var(--muted-foreground)] hover:text-[var(--error)] cursor-pointer"
-                          title="删除档案"
-                          aria-label="删除档案"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )
+                      <button
+                        type="button"
+                        onClick={() => setDeleteTarget(p)}
+                        className="p-1 rounded text-[var(--muted-foreground)] hover:text-[var(--error)] cursor-pointer"
+                        title="删除档案"
+                        aria-label="删除档案"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     )}
                   </div>
                 </div>
@@ -352,15 +555,31 @@ export function SettingsPage({
           className="surface-card rounded-xl p-5 card-pad space-y-4 text-xs"
         >
           <div className="flex items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold">
-              {creatingNew
-                ? '新建控制隧道配置 (client.toml)'
-                : `编辑配置档案：${selectedProfile?.name || '默认'}`}
-            </h2>
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-semibold">
+                {creatingNew
+                  ? '新建控制隧道配置 (client.toml)'
+                  : `编辑配置档案：${selectedProfile?.name || '默认'}`}
+              </h2>
+              {isDirty && (
+                <span className="pill-warning text-[10px] px-1.5 py-0.5 rounded">
+                  未保存
+                </span>
+              )}
+            </div>
             {creatingNew && (
               <button
                 type="button"
-                onClick={() => setCreatingNew(false)}
+                onClick={() => {
+                  if (isDirty) {
+                    const fallback = profiles[0]?.id;
+                    if (fallback) {
+                      setPendingNav({ type: 'select', profileId: fallback });
+                    }
+                  } else {
+                    setCreatingNew(false);
+                  }
+                }}
                 className="text-xs text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer"
               >
                 取消新建
@@ -600,7 +819,7 @@ export function SettingsPage({
           </div>
         </form>
 
-        {/* Right: Desktop Preferences + Version & Self-Update */}
+        {/* Right: Desktop Preferences + Data Dir + Version & Self-Update */}
         <div className="space-y-4">
           <div className="surface-card rounded-xl p-5 card-pad space-y-4 text-xs">
             <h2 className="text-sm font-semibold">桌面界面与系统偏好</h2>
@@ -657,6 +876,67 @@ export function SettingsPage({
                       onClick={() => void handlePrefChange({ density: opt.value })}
                       className={`px-2.5 py-1 rounded-md font-medium cursor-pointer transition-colors ${
                         prefs.density === opt.value
+                          ? 'bg-[var(--primary)] text-[var(--primary-foreground)]'
+                          : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-[var(--border)]">
+                <div>
+                  <div className="font-medium">界面语言 (Language)</div>
+                  <div className="text-[11px] text-[var(--muted-foreground)]">
+                    切换桌面导航与系统提示语言
+                  </div>
+                </div>
+                <div className="inline-flex rounded-lg border border-[var(--border)] p-0.5 bg-[var(--background)]">
+                  {(
+                    [
+                      { value: 'zh-CN', label: '简体中文' },
+                      { value: 'en-US', label: 'English' },
+                    ] as Array<{ value: 'zh-CN' | 'en-US'; label: string }>
+                  ).map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => void handlePrefChange({ language: opt.value })}
+                      className={`px-2.5 py-1 rounded-md font-medium cursor-pointer transition-colors ${
+                        (prefs.language ?? 'zh-CN') === opt.value
+                          ? 'bg-[var(--primary)] text-[var(--primary-foreground)]'
+                          : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-[var(--border)]">
+                <div>
+                  <div className="font-medium">界面字号</div>
+                  <div className="text-[11px] text-[var(--muted-foreground)]">
+                    调整全局文字缩放比例
+                  </div>
+                </div>
+                <div className="inline-flex rounded-lg border border-[var(--border)] p-0.5 bg-[var(--background)]">
+                  {(
+                    [
+                      { value: 'sm', label: '小' },
+                      { value: 'md', label: '标准' },
+                      { value: 'lg', label: '大' },
+                    ] as Array<{ value: 'sm' | 'md' | 'lg'; label: string }>
+                  ).map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => void handlePrefChange({ font_size: opt.value })}
+                      className={`px-2.5 py-1 rounded-md font-medium cursor-pointer transition-colors ${
+                        (prefs.font_size ?? 'md') === opt.value
                           ? 'bg-[var(--primary)] text-[var(--primary-foreground)]'
                           : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
                       }`}
@@ -729,6 +1009,52 @@ export function SettingsPage({
             </div>
           </div>
 
+          {/* Data Directory & Portable Mode Card */}
+          <div className="surface-card rounded-xl p-5 card-pad space-y-3 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <HardDrive className="w-4 h-4 text-[var(--primary)]" />
+                <h2 className="text-sm font-semibold">数据目录与便携模式</h2>
+              </div>
+              {dataDirInfo && (
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                    dataDirInfo.is_portable ? 'pill-primary' : 'pill-neutral'
+                  }`}
+                >
+                  {dataDirInfo.is_portable ? '便携模式 (Portable)' : '标准模式'}
+                </span>
+              )}
+            </div>
+
+            <div className="rounded-lg bg-[var(--background)] border border-[var(--border)] p-3 space-y-1">
+              <div className="text-[11px] text-[var(--muted-foreground)]">当前数据目录</div>
+              <div className="mono break-all text-[var(--foreground)]">
+                {dataDirInfo?.data_dir || stateDir || '默认受控数据目录'}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleOpenDataDir()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg btn-secondary cursor-pointer"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                <span>打开数据目录</span>
+              </button>
+              <button
+                type="button"
+                disabled={changingDataDir}
+                onClick={() => void handleChangeDataDir()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg btn-secondary cursor-pointer"
+              >
+                {changingDataDir && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>更改数据目录…</span>
+              </button>
+            </div>
+          </div>
+
           {/* Version & Self-Update Card */}
           <div className="surface-card rounded-xl p-5 card-pad space-y-3 text-xs">
             <div className="flex items-center justify-between gap-2">
@@ -783,7 +1109,7 @@ export function SettingsPage({
                 <button
                   type="button"
                   disabled={applyingUpdate}
-                  onClick={() => void handleApplyUpdate()}
+                  onClick={() => setConfirmUpdateOpen(true)}
                   className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg btn-primary font-medium cursor-pointer"
                 >
                   {applyingUpdate ? (
@@ -795,10 +1121,26 @@ export function SettingsPage({
                 </button>
               )}
 
+              {updateInfo?.has_rollback && (
+                <button
+                  type="button"
+                  disabled={rollingBack}
+                  onClick={() => void handleRollbackUpdate()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg btn-secondary text-[var(--warning)] cursor-pointer"
+                >
+                  {rollingBack ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RotateCcw className="w-3.5 h-3.5" />
+                  )}
+                  <span>回滚至上一版本</span>
+                </button>
+              )}
+
               {updateInfo?.release_url && (
                 <button
                   type="button"
-                  onClick={() => void desktopAPI.OpenExternalURL(updateInfo.release_url!)}
+                  onClick={() => void handleOpenReleaseURL(updateInfo.release_url!)}
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[var(--primary)] hover:underline cursor-pointer"
                 >
                   <span>查看发布说明</span>
@@ -809,6 +1151,60 @@ export function SettingsPage({
           </div>
         </div>
       </div>
+
+      {/* Discard unsaved form changes ConfirmDialog */}
+      <ConfirmDialog
+        open={pendingNav !== null}
+        title="放弃未保存的配置更改？"
+        message="当前配置档案表单中有尚未保存的修改，切换后这些更改将会丢失，是否继续？"
+        confirmLabel="放弃并切换"
+        variant="warning"
+        onConfirm={handleDiscardAndNavigate}
+        onCancel={() => setPendingNav(null)}
+      />
+
+      {/* Prompt reconnect after saving active profile */}
+      <ConfirmDialog
+        open={promptReconnectOpen}
+        title="配置已保存"
+        message="配置已保存，是否立即重连使更改生效？"
+        confirmLabel="立即重连"
+        cancelLabel="稍后手动重连"
+        variant="info"
+        onConfirm={async () => {
+          setPromptReconnectOpen(false);
+          await onReconnectTunnel();
+        }}
+        onCancel={() => setPromptReconnectOpen(false)}
+      />
+
+      {/* Delete profile ConfirmDialog */}
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title="确认删除配置档案"
+        message={
+          deleteTarget
+            ? `确定要删除配置档案「${deleteTarget.name}」(${deleteTarget.server_addr}:${deleteTarget.server_port}) 吗？此操作不可撤销。`
+            : ''
+        }
+        confirmLabel="确认删除"
+        variant="danger"
+        busy={deletingProfile}
+        onConfirm={handleConfirmDeleteProfile}
+        onCancel={() => setDeleteTarget(null)}
+      />
+
+      {/* Apply Update ConfirmDialog */}
+      <ConfirmDialog
+        open={confirmUpdateOpen}
+        title="确认应用在线更新"
+        message={`即将下载并更新至版本 ${updateInfo?.latest_version || ''}，更新过程中控制隧道将短暂重启。是否立即开始？`}
+        confirmLabel="立即更新"
+        variant="info"
+        busy={applyingUpdate}
+        onConfirm={handleConfirmApplyUpdate}
+        onCancel={() => setConfirmUpdateOpen(false)}
+      />
     </div>
   );
 }

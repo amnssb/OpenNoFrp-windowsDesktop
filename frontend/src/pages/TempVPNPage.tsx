@@ -22,9 +22,12 @@ import {
   formatCountdown,
   truncateFingerprint,
 } from '../lib/format';
+import { ConfirmDialog } from '../components/ConfirmDialog';
+import { Modal } from '../components/Modal';
 
 interface TempVPNPageProps {
   vpn: VPNStatus | null;
+  wintunVerbose?: boolean;
   onVPNChange: (vpn: VPNStatus) => void;
   onNotify: (kind: 'success' | 'error' | 'info' | 'warning', message: string) => void;
 }
@@ -38,7 +41,11 @@ const DEFAULT_BOOKMARKS: VPNPortBookmark[] = [
 
 const HOST_ALIAS_RE = /^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$/;
 
-function formatBookmarkTarget(bm: VPNPortBookmark, host: string): {
+function formatBookmarkTarget(
+  bm: VPNPortBookmark,
+  host: string,
+  sshUser: string,
+): {
   display: string;
   copyText: string;
   openURL?: string;
@@ -49,35 +56,50 @@ function formatBookmarkTarget(bm: VPNPortBookmark, host: string): {
     return { display: url, copyText: url, openURL: url };
   }
   if (proto === 'ssh') {
-    const cmd = bm.port === 22 ? `ssh root@${host}` : `ssh -p ${bm.port} root@${host}`;
+    const user = sshUser.trim() || 'root';
+    const cmd =
+      bm.port === 22 ? `ssh ${user}@${host}` : `ssh -p ${bm.port} ${user}@${host}`;
     return { display: cmd, copyText: cmd };
   }
   if (proto === 'rdp') {
-    const addr = `${host}:${bm.port}`;
-    return { display: `mstsc /v:${addr}`, copyText: addr };
+    const cmd = `mstsc /v:${host}:${bm.port}`;
+    return { display: cmd, copyText: cmd };
   }
   const addr = `${host}:${bm.port}`;
   return { display: addr, copyText: addr };
 }
 
-export function TempVPNPage({ vpn, onVPNChange, onNotify }: TempVPNPageProps) {
+export function TempVPNPage({
+  vpn,
+  wintunVerbose = false,
+  onVPNChange,
+  onNotify,
+}: TempVPNPageProps) {
   const leases = useMemo(() => vpn?.leases ?? [], [vpn?.leases]);
   const [selectedLeaseId, setSelectedLeaseId] = useState<string>('');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [dragging, setDragging] = useState(false);
 
-  const [verboseEnabled, setVerboseEnabled] = useState(vpn?.verbose ?? true);
+  const [verboseEnabled, setVerboseEnabled] = useState<boolean>(
+    () => vpn?.verbose ?? wintunVerbose,
+  );
+  const [sshUser, setSshUser] = useState('root');
   const [toggling, setToggling] = useState(false);
   const [hostInput, setHostInput] = useState('');
   const [savingHosts, setSavingHosts] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  // Add custom bookmark state
+  // Delete lease confirmation
+  const [deleteTarget, setDeleteTarget] = useState<VPNLeaseEntry | null>(null);
+  const [deletingLease, setDeletingLease] = useState(false);
+
+  // Add/delete custom bookmark state
   const [showAddBm, setShowAddBm] = useState(false);
   const [bmLabel, setBmLabel] = useState('');
   const [bmPort, setBmPort] = useState('3000');
   const [bmProtocol, setBmProtocol] = useState('http');
   const [savingBm, setSavingBm] = useState(false);
+  const [deletingBmPort, setDeletingBmPort] = useState<number | null>(null);
 
   // Manual JSON paste modal
   const [pasteModalOpen, setPasteModalOpen] = useState(false);
@@ -87,12 +109,24 @@ export function TempVPNPage({ vpn, onVPNChange, onNotify }: TempVPNPageProps) {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const consoleRef = useRef<HTMLDivElement | null>(null);
+  const consoleAtBottomRef = useRef(true);
 
-  // 1-second live countdown clock
+  // Sync verboseEnabled from preferences / live VPN state
   useEffect(() => {
+    if (vpn?.connected || vpn?.connecting) {
+      setVerboseEnabled(Boolean(vpn.verbose));
+    } else {
+      setVerboseEnabled(Boolean(vpn?.verbose ?? wintunVerbose));
+    }
+  }, [wintunVerbose, vpn?.verbose, vpn?.connected, vpn?.connecting]);
+
+  // 1-second live countdown clock (only when leases exist)
+  useEffect(() => {
+    if (leases.length === 0) return;
+    setNowMs(Date.now());
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
-  }, []);
+  }, [leases.length]);
 
   // Auto-select active lease or first lease
   useEffect(() => {
@@ -105,10 +139,11 @@ export function TempVPNPage({ vpn, onVPNChange, onNotify }: TempVPNPageProps) {
     }
   }, [leases, vpn?.active_lease_id, selectedLeaseId]);
 
-  // Auto-scroll verbose console
+  // Smart auto-scroll verbose console
   useEffect(() => {
-    if (consoleRef.current) {
-      consoleRef.current.scrollTop = consoleRef.current.scrollHeight;
+    const el = consoleRef.current;
+    if (el && consoleAtBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
     }
   }, [vpn?.verbose_lines]);
 
@@ -165,19 +200,31 @@ export function TempVPNPage({ vpn, onVPNChange, onNotify }: TempVPNPageProps) {
       }
       await importRawCredential('', text);
     } catch {
-      // Clipboard API may be restricted; gracefully open manual paste modal
       setPasteModalOpen(true);
     }
   };
 
-  const handleDeleteLease = async (lease: VPNLeaseEntry) => {
+  const handleConfirmDeleteLease = async () => {
+    if (!deleteTarget) return;
+    const lease = deleteTarget;
+    const isActiveLease =
+      (vpn?.connected || vpn?.connecting) && vpn.active_lease_id === lease.id;
+
+    setDeletingLease(true);
     try {
+      if (isActiveLease) {
+        const disconnected = await desktopAPI.DisconnectVPN();
+        onVPNChange(disconnected);
+      }
       await desktopAPI.DeleteVPNLease(lease.id);
       const nextStatus = await desktopAPI.GetVPNStatus();
       onVPNChange(nextStatus);
-      onNotify('info', `已移除临时 VPN 凭据「${lease.label}」`);
+      setDeleteTarget(null);
+      onNotify('info', `已移除临时 VPN 凭据「${lease.label || lease.server}」`);
     } catch (err) {
       onNotify('error', `删除凭据失败: ${extractErrorMessage(err)}`);
+    } finally {
+      setDeletingLease(false);
     }
   };
 
@@ -185,7 +232,18 @@ export function TempVPNPage({ vpn, onVPNChange, onNotify }: TempVPNPageProps) {
     if (!selectedLease) return;
     setToggling(true);
     try {
-      if (vpn?.connected || vpn?.connecting) {
+      const isAnyActive = Boolean(vpn?.connected || vpn?.connecting);
+      const isDifferentLease = isAnyActive && selectedLease.id !== vpn?.active_lease_id;
+
+      if (isDifferentLease) {
+        await desktopAPI.DisconnectVPN();
+        const st = await desktopAPI.ConnectVPN(selectedLease.id, verboseEnabled);
+        onVPNChange(st);
+        onNotify(
+          'success',
+          `已切换并连接临时 VPN (${st.virtual_ip || '10.203.0.1/32'})`,
+        );
+      } else if (isAnyActive) {
         const st = await desktopAPI.DisconnectVPN();
         onVPNChange(st);
         onNotify('info', '已断开临时 VPN 并清理临时路由与 hosts 标记');
@@ -286,6 +344,20 @@ export function TempVPNPage({ vpn, onVPNChange, onNotify }: TempVPNPageProps) {
     }
   };
 
+  const handleDeleteBookmark = async (port: number) => {
+    if (!selectedLease) return;
+    setDeletingBmPort(port);
+    try {
+      const nextStatus = await desktopAPI.DeleteVPNBookmark(selectedLease.id, port);
+      onVPNChange(nextStatus);
+      onNotify('info', `已移除端口 :${port} 自定义书签`);
+    } catch (err) {
+      onNotify('error', `删除书签失败: ${extractErrorMessage(err)}`);
+    } finally {
+      setDeletingBmPort(null);
+    }
+  };
+
   const handleCopy = async (key: string, text: string) => {
     const ok = await copyToClipboard(text);
     if (ok) {
@@ -303,15 +375,30 @@ export function TempVPNPage({ vpn, onVPNChange, onNotify }: TempVPNPageProps) {
     }
   };
 
+  const customBookmarkSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const bm of selectedLease?.bookmarks ?? []) {
+      set.add(`${bm.protocol.toLowerCase()}:${bm.port}`);
+    }
+    return set;
+  }, [selectedLease?.bookmarks]);
+
   const mergedBookmarks = useMemo(() => {
     const custom = selectedLease?.bookmarks ?? [];
     const seen = new Set<string>();
-    const result: VPNPortBookmark[] = [];
-    for (const bm of [...custom, ...DEFAULT_BOOKMARKS]) {
+    const result: Array<VPNPortBookmark & { isCustom: boolean }> = [];
+    for (const bm of custom) {
       const k = `${bm.protocol.toLowerCase()}:${bm.port}`;
       if (!seen.has(k)) {
         seen.add(k);
-        result.push(bm);
+        result.push({ ...bm, isCustom: true });
+      }
+    }
+    for (const bm of DEFAULT_BOOKMARKS) {
+      const k = `${bm.protocol.toLowerCase()}:${bm.port}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        result.push({ ...bm, isCustom: false });
       }
     }
     return result;
@@ -413,7 +500,9 @@ export function TempVPNPage({ vpn, onVPNChange, onNotify }: TempVPNPageProps) {
                   key={lease.id}
                   onClick={() => setSelectedLeaseId(lease.id)}
                   className={`surface-card rounded-xl p-3 cursor-pointer transition-colors flex items-start justify-between gap-2 ${
-                    selected ? 'border-[var(--primary)] ring-1 ring-[var(--primary)]/30' : 'hover:border-[var(--muted-foreground)]/40'
+                    selected
+                      ? 'border-[var(--primary)] ring-1 ring-[var(--primary)]/30'
+                      : 'hover:border-[var(--muted-foreground)]/40'
                   }`}
                 >
                   <div className="min-w-0 space-y-1">
@@ -451,7 +540,7 @@ export function TempVPNPage({ vpn, onVPNChange, onNotify }: TempVPNPageProps) {
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      void handleDeleteLease(lease);
+                      setDeleteTarget(lease);
                     }}
                     className="p-1 rounded-md text-[var(--muted-foreground)] hover:text-[var(--error)] hover:bg-[var(--secondary)] cursor-pointer shrink-0"
                     title="移除该会话凭据"
@@ -522,8 +611,8 @@ export function TempVPNPage({ vpn, onVPNChange, onNotify }: TempVPNPageProps) {
                 type="button"
                 disabled={
                   toggling ||
-                  (!vpn?.connected &&
-                    !vpn?.connecting &&
+                  (!isSelectedActive &&
+                    !isSelectedConnecting &&
                     (selectedLease.expired || selectedCountdown.expired))
                 }
                 onClick={() => void handleToggleConnect()}
@@ -545,7 +634,7 @@ export function TempVPNPage({ vpn, onVPNChange, onNotify }: TempVPNPageProps) {
                     ? '断开 VPN'
                     : isSelectedConnecting
                       ? '连接中...'
-                      : vpn?.connected
+                      : vpn?.connected || vpn?.connecting
                         ? '切换并连接'
                         : '一键连接'}
                 </span>
@@ -621,7 +710,17 @@ export function TempVPNPage({ vpn, onVPNChange, onNotify }: TempVPNPageProps) {
               <span className="text-xs font-medium text-[var(--muted-foreground)]">
                 目标回环端口快捷访问 (主地址: <span className="mono">{primaryHost}</span>)
               </span>
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-3 flex-wrap">
+                <label className="inline-flex items-center gap-1.5 text-xs text-[var(--muted-foreground)]">
+                  <span>SSH 用户名</span>
+                  <input
+                    type="text"
+                    value={sshUser}
+                    onChange={(e) => setSshUser(e.target.value)}
+                    placeholder="root"
+                    className="w-20 mono text-xs input-field rounded-md px-2 py-0.5"
+                  />
+                </label>
                 <button
                   type="button"
                   onClick={() => setShowAddBm((v) => !v)}
@@ -702,7 +801,10 @@ export function TempVPNPage({ vpn, onVPNChange, onNotify }: TempVPNPageProps) {
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
               {mergedBookmarks.map((bm) => {
                 const key = `${bm.protocol}:${bm.port}`;
-                const target = formatBookmarkTarget(bm, primaryHost);
+                const target = formatBookmarkTarget(bm, primaryHost, sshUser);
+                const isCustom =
+                  bm.isCustom || customBookmarkSet.has(key.toLowerCase());
+
                 return (
                   <div
                     key={key}
@@ -711,9 +813,27 @@ export function TempVPNPage({ vpn, onVPNChange, onNotify }: TempVPNPageProps) {
                     <div className="min-w-0">
                       <div className="flex items-center justify-between gap-1.5">
                         <span className="text-xs font-medium truncate">{bm.label}</span>
-                        <span className="mono uppercase text-[10px] text-[var(--muted-foreground)] shrink-0">
-                          :{bm.port}
-                        </span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <span className="mono uppercase text-[10px] text-[var(--muted-foreground)]">
+                            :{bm.port}
+                          </span>
+                          {isCustom && (
+                            <button
+                              type="button"
+                              disabled={deletingBmPort === bm.port}
+                              onClick={() => void handleDeleteBookmark(bm.port)}
+                              className="p-0.5 rounded text-[var(--muted-foreground)] hover:text-[var(--error)] cursor-pointer"
+                              title="删除自定义书签"
+                              aria-label="删除自定义书签"
+                            >
+                              {deletingBmPort === bm.port ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Trash2 className="w-3 h-3" />
+                              )}
+                            </button>
+                          )}
+                        </div>
                       </div>
                       <div
                         className="mono text-[11px] text-[var(--muted-foreground)] mt-0.5 truncate"
@@ -762,6 +882,12 @@ export function TempVPNPage({ vpn, onVPNChange, onNotify }: TempVPNPageProps) {
               </div>
               <div
                 ref={consoleRef}
+                onScroll={() => {
+                  const el = consoleRef.current;
+                  if (!el) return;
+                  consoleAtBottomRef.current =
+                    el.scrollHeight - el.scrollTop - el.clientHeight <= 36;
+                }}
                 className="rounded-lg bg-[var(--background)] border border-[var(--border)] p-3 mono text-xs space-y-1 text-[var(--muted-foreground)] max-h-48 overflow-y-auto"
               >
                 {verboseLines.length === 0 ? (
@@ -788,83 +914,98 @@ export function TempVPNPage({ vpn, onVPNChange, onNotify }: TempVPNPageProps) {
         </div>
       )}
 
+      {/* Delete Lease ConfirmDialog */}
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title="确认移除临时 VPN 凭据"
+        message={
+          deleteTarget
+            ? (vpn?.connected || vpn?.connecting) && vpn.active_lease_id === deleteTarget.id
+              ? `会话「${deleteTarget.label || deleteTarget.server}」当前正在运行，移除前将自动断开临时 VPN 并清理临时路由与 hosts 标记，是否继续？`
+              : `确定要移除临时 VPN 凭据「${deleteTarget.label || deleteTarget.server}」吗？`
+            : ''
+        }
+        confirmLabel="确认移除"
+        variant="danger"
+        busy={deletingLease}
+        onConfirm={handleConfirmDeleteLease}
+        onCancel={() => setDeleteTarget(null)}
+      />
+
       {/* Manual Paste JSON Modal */}
-      {pasteModalOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-black/50 grid place-items-center p-4"
-          onClick={() => !importing && setPasteModalOpen(false)}
-        >
-          <div
-            className="w-full max-w-lg surface-card rounded-2xl p-5 space-y-4 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
+      <Modal
+        open={pasteModalOpen}
+        onClose={() => !importing && setPasteModalOpen(false)}
+        title="粘贴 opennofrp-vpn.json 凭据"
+        maxWidthClass="max-w-lg"
+        closeDisabled={importing}
+        className="space-y-4"
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h3 className="text-base font-semibold">粘贴 opennofrp-vpn.json 凭据</h3>
+            <p className="text-xs text-[var(--muted-foreground)] mt-0.5">
+              支持直接粘贴面板导出的完整临时 VPN JSON 字符串
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={importing}
+            onClick={() => setPasteModalOpen(false)}
+            className="p-1.5 rounded-lg border border-[var(--border)] hover:bg-[var(--secondary)] cursor-pointer"
+            aria-label="关闭"
           >
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h3 className="text-base font-semibold">粘贴 opennofrp-vpn.json 凭据</h3>
-                <p className="text-xs text-[var(--muted-foreground)] mt-0.5">
-                  支持直接粘贴面板导出的完整临时 VPN JSON 字符串
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={importing}
-                onClick={() => setPasteModalOpen(false)}
-                className="p-1.5 rounded-lg border border-[var(--border)] hover:bg-[var(--secondary)] cursor-pointer"
-                aria-label="关闭"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
+            <X className="w-4 h-4" />
+          </button>
+        </div>
 
-            <div className="space-y-3 text-xs">
-              <div>
-                <label className="block text-[var(--muted-foreground)] mb-1">
-                  备注名称 (可选)
-                </label>
-                <input
-                  type="text"
-                  value={importLabel}
-                  onChange={(e) => setImportLabel(e.target.value)}
-                  placeholder="例如：办公室 Linux 开发机"
-                  className="w-full input-field rounded-lg px-3 py-2"
-                />
-              </div>
-              <div>
-                <label className="block text-[var(--muted-foreground)] mb-1">
-                  JSON 凭据内容 *
-                </label>
-                <textarea
-                  rows={7}
-                  value={importJSON}
-                  onChange={(e) => setImportJSON(e.target.value)}
-                  placeholder={`{\n  "server": "120.26.183.14:17000",\n  "token": "onfr_vpn_...",\n  "fingerprint": "SHA256:...",\n  "expires_at": 1760000000\n}`}
-                  className="w-full mono input-field rounded-xl p-3"
-                />
-              </div>
-            </div>
-
-            <div className="pt-2 border-t border-[var(--border)] flex justify-end gap-2 text-xs">
-              <button
-                type="button"
-                disabled={importing}
-                onClick={() => setPasteModalOpen(false)}
-                className="px-3.5 py-2 rounded-lg btn-secondary cursor-pointer"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                disabled={importing || !importJSON.trim()}
-                onClick={() => void importRawCredential(importLabel, importJSON)}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg btn-primary font-medium cursor-pointer"
-              >
-                {importing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                <span>校验并导入</span>
-              </button>
-            </div>
+        <div className="space-y-3 text-xs">
+          <div>
+            <label className="block text-[var(--muted-foreground)] mb-1">
+              备注名称 (可选)
+            </label>
+            <input
+              type="text"
+              value={importLabel}
+              onChange={(e) => setImportLabel(e.target.value)}
+              placeholder="例如：办公室 Linux 开发机"
+              className="w-full input-field rounded-lg px-3 py-2"
+            />
+          </div>
+          <div>
+            <label className="block text-[var(--muted-foreground)] mb-1">
+              JSON 凭据内容 *
+            </label>
+            <textarea
+              rows={7}
+              value={importJSON}
+              onChange={(e) => setImportJSON(e.target.value)}
+              placeholder={`{\n  "server": "120.26.183.14:17000",\n  "token": "onfr_vpn_...",\n  "fingerprint": "SHA256:...",\n  "expires_at": 1760000000\n}`}
+              className="w-full mono input-field rounded-xl p-3"
+            />
           </div>
         </div>
-      )}
+
+        <div className="pt-2 border-t border-[var(--border)] flex justify-end gap-2 text-xs">
+          <button
+            type="button"
+            disabled={importing}
+            onClick={() => setPasteModalOpen(false)}
+            className="px-3.5 py-2 rounded-lg btn-secondary cursor-pointer"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            disabled={importing || !importJSON.trim()}
+            onClick={() => void importRawCredential(importLabel, importJSON)}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg btn-primary font-medium cursor-pointer"
+          >
+            {importing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            <span>校验并导入</span>
+          </button>
+        </div>
+      </Modal>
     </div>
   );
 }

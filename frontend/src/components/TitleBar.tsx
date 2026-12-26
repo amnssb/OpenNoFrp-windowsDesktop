@@ -1,27 +1,36 @@
+import { useEffect, useState } from 'react';
 import {
   ArrowUpRight,
-  Menu,
+  Copy,
   Minus,
+  Monitor,
   Moon,
   Plus,
   Square,
   Sun,
   X,
 } from 'lucide-react';
-import type { OverviewStatus, Profile } from '../types';
+import type { OverviewStatus, Profile, ThemePreference } from '../types';
 import { tunnelStateMeta } from '../lib/format';
-import { windowClose, windowMinimise, windowToggleMaximise } from '../lib/bridge';
+import {
+  isWailsRuntime,
+  windowClose,
+  windowIsMaximised,
+  windowMinimise,
+  windowToggleMaximise,
+} from '../lib/bridge';
 
 interface TitleBarProps {
   overview: OverviewStatus | null;
   profiles: Profile[];
   switchingProfile: boolean;
   resolvedTheme: 'light' | 'dark';
+  themePreference?: ThemePreference;
   closeToTray: boolean;
   onSwitchProfile: (id: string) => void;
   onToggleTheme: () => void;
   onOpenOnboarding: () => void;
-  onToggleMobileNav: () => void;
+  onToggleMobileNav?: () => void;
   onClickStatusPill: () => void;
 }
 
@@ -30,29 +39,46 @@ export function TitleBar({
   profiles,
   switchingProfile,
   resolvedTheme,
+  themePreference,
   closeToTray,
   onSwitchProfile,
   onToggleTheme,
   onOpenOnboarding,
-  onToggleMobileNav,
   onClickStatusPill,
 }: TitleBarProps) {
+  const [maximised, setMaximised] = useState(false);
+  const inWails = isWailsRuntime();
+
+  useEffect(() => {
+    if (!inWails) return;
+    let active = true;
+    const syncMaximised = () => {
+      void windowIsMaximised().then((val) => {
+        if (active) setMaximised(val);
+      });
+    };
+    syncMaximised();
+    window.addEventListener('resize', syncMaximised);
+    return () => {
+      active = false;
+      window.removeEventListener('resize', syncMaximised);
+    };
+  }, [inWails]);
+
   const tunnelMeta = tunnelStateMeta(overview?.tunnel_state);
   const activeProfileId = overview?.active_profile_id || profiles[0]?.id || '';
+
+  const effectiveThemePref: ThemePreference = themePreference ?? resolvedTheme;
+  const themeTitle =
+    effectiveThemePref === 'system'
+      ? '当前主题：跟随系统（点击切换）'
+      : effectiveThemePref === 'dark'
+        ? '当前主题：深色模式（点击切换）'
+        : '当前主题：浅色模式（点击切换）';
 
   return (
     <header className="wails-drag h-12 shrink-0 px-3 sm:px-4 border-b border-[var(--border)] bg-[var(--sidebar)] flex items-center justify-between gap-2 select-none">
       <div className="flex items-center gap-2.5 min-w-0">
-        <button
-          type="button"
-          onClick={onToggleMobileNav}
-          className="wails-nodrag md:hidden w-7 h-7 rounded-lg border border-[var(--border)] bg-[var(--card)] grid place-items-center text-[var(--foreground)] hover:bg-[var(--secondary)] cursor-pointer"
-          title="切换导航菜单"
-          aria-label="切换导航菜单"
-        >
-          <Menu className="w-4 h-4" />
-        </button>
-
         <div className="flex items-center gap-2 shrink-0">
           <div className="w-6 h-6 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] grid place-items-center shadow-sm">
             <ArrowUpRight className="w-3.5 h-3.5 stroke-[2.5]" />
@@ -120,45 +146,56 @@ export function TitleBar({
           type="button"
           onClick={onToggleTheme}
           className="w-7 h-7 rounded-lg border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--secondary)] grid place-items-center text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer transition-colors"
-          title={resolvedTheme === 'dark' ? '切换至浅色主题' : '切换至深色主题'}
+          title={themeTitle}
           aria-label="切换主题"
         >
-          {resolvedTheme === 'dark' ? (
-            <Sun className="w-3.5 h-3.5" />
-          ) : (
+          {effectiveThemePref === 'system' ? (
+            <Monitor className="w-3.5 h-3.5" />
+          ) : effectiveThemePref === 'dark' ? (
             <Moon className="w-3.5 h-3.5" />
+          ) : (
+            <Sun className="w-3.5 h-3.5" />
           )}
         </button>
 
-        <div className="flex items-center gap-0.5 pl-1.5 ml-0.5 border-l border-[var(--border)] text-[var(--muted-foreground)]">
-          <button
-            type="button"
-            onClick={() => windowMinimise()}
-            className="w-7 h-7 rounded-md grid place-items-center hover:bg-[var(--secondary)] hover:text-[var(--foreground)] cursor-pointer transition-colors"
-            title="最小化"
-            aria-label="最小化"
-          >
-            <Minus className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => windowToggleMaximise()}
-            className="w-7 h-7 rounded-md grid place-items-center hover:bg-[var(--secondary)] hover:text-[var(--foreground)] cursor-pointer transition-colors"
-            title="最大化 / 还原"
-            aria-label="最大化或还原"
-          >
-            <Square className="w-3 h-3" />
-          </button>
-          <button
-            type="button"
-            onClick={() => windowClose(closeToTray)}
-            className="w-7 h-7 rounded-md grid place-items-center hover:bg-[var(--error)] hover:text-white cursor-pointer transition-colors"
-            title={closeToTray ? '隐藏至系统托盘' : '退出程序'}
-            aria-label={closeToTray ? '隐藏至系统托盘' : '退出程序'}
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
+        {inWails && (
+          <div className="flex items-center gap-0.5 pl-1.5 ml-0.5 border-l border-[var(--border)] text-[var(--muted-foreground)]">
+            <button
+              type="button"
+              onClick={() => windowMinimise()}
+              className="w-7 h-7 rounded-md grid place-items-center hover:bg-[var(--secondary)] hover:text-[var(--foreground)] cursor-pointer transition-colors"
+              title="最小化"
+              aria-label="最小化"
+            >
+              <Minus className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                windowToggleMaximise();
+                void windowIsMaximised().then(setMaximised);
+              }}
+              className="w-7 h-7 rounded-md grid place-items-center hover:bg-[var(--secondary)] hover:text-[var(--foreground)] cursor-pointer transition-colors"
+              title={maximised ? '向下还原' : '最大化'}
+              aria-label={maximised ? '向下还原' : '最大化'}
+            >
+              {maximised ? (
+                <Copy className="w-3 h-3" />
+              ) : (
+                <Square className="w-3 h-3" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => windowClose(closeToTray)}
+              className="w-7 h-7 rounded-md grid place-items-center hover:bg-[var(--error)] hover:text-white cursor-pointer transition-colors"
+              title={closeToTray ? '隐藏至系统托盘' : '退出程序'}
+              aria-label={closeToTray ? '隐藏至系统托盘' : '退出程序'}
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
       </div>
     </header>
   );

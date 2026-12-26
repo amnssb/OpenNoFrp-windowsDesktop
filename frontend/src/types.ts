@@ -135,6 +135,13 @@ export interface DesktopPreferences {
   active_profile: string;
   preferred_mode: PreferredRuntimeMode;
   wintun_verbose: boolean;
+  language?: 'zh-CN' | 'en-US';
+  font_size?: 'sm' | 'md' | 'lg';
+  window_width?: number;
+  window_height?: number;
+  window_x?: number;
+  window_y?: number;
+  window_maximised?: boolean;
 }
 
 export interface TrafficSample {
@@ -198,6 +205,14 @@ export interface RuleView {
   domains?: string;
   path_prefix?: string;
   tls_mode?: string;
+  redirect_https: boolean;
+  strip_prefix: boolean;
+  host_rewrite: string;
+  guard_allow: string;
+  guard_deny: string;
+  max_conns_per_ip: number;
+  conn_rate_per_min: number;
+  bandwidth_kbps: number;
   preserve_source_ip: boolean;
   proxy_protocol?: number;
   enabled: boolean;
@@ -247,11 +262,29 @@ export interface PanelClientSummary {
   rule_count: number;
 }
 
+export interface PanelTestRequest {
+  panel_url: string;
+  token?: string;
+  profile_id?: string;
+}
+
 export interface PanelTestResult {
   ok: boolean;
   client_count: number;
   read_only: boolean;
   message: string;
+}
+
+export interface DataDirInfo {
+  data_dir: string;
+  is_portable: boolean;
+  config_dir: string;
+}
+
+export interface LocalPortTestResult {
+  reachable: boolean;
+  latency_ms: number;
+  error?: string;
 }
 
 export interface VPNPortBookmark {
@@ -320,6 +353,7 @@ export interface UpdateCheckInfo {
   current_version: string;
   latest_version: string;
   has_update: boolean;
+  has_rollback?: boolean;
   release_url?: string;
   notes?: string;
   error?: string;

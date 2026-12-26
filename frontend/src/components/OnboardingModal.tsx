@@ -18,6 +18,7 @@ import type {
 } from '../types';
 import { desktopAPI } from '../lib/bridge';
 import { extractErrorMessage, truncateFingerprint } from '../lib/format';
+import { Modal } from './Modal';
 
 interface OnboardingModalProps {
   open: boolean;
@@ -29,10 +30,11 @@ interface OnboardingModalProps {
 type OnboardTab = 'paste' | 'existing' | 'manual';
 
 const SAMPLE_TOML = `[server]
-addr = "120.26.183.14"
+addr = "203.0.113.10"
 port = 17000
-token = "onfr_reg_7f8b92c4a1d0e5b3"
-fingerprint = "SHA256:2D:4F:9A:81:C3:E0:7B:14:98:F2:06:A1:8C:4D:3E:11"`;
+token = "onfr_reg_example_token"
+fingerprint = "SHA256:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"
+# panel_url = "https://panel.example.com"`;
 
 export function OnboardingModal({
   open,
@@ -67,19 +69,31 @@ export function OnboardingModal({
   const [manualPanelToken, setManualPanelToken] = useState('');
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setTab('paste');
+      setInstallService(true);
+      setSubmitting(false);
+      setError('');
+      setRawInput('');
+      setParsing(false);
+      setParsed(null);
+      setParseError('');
+      setPasteName('');
+      setDetecting(false);
+      setExisting(null);
+      setExistingName('本机现有 OpenNoFrp 节点');
+      setManualName('');
+      setManualAddr('');
+      setManualPort('17000');
+      setManualToken('');
+      setManualFingerprint('');
+      setManualPanelURL('');
+      setManualPanelToken('');
+      return;
+    }
     setError('');
     setSubmitting(false);
   }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !submitting) onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, submitting, onClose]);
 
   // Debounced smart-paste parser
   useEffect(() => {
@@ -98,8 +112,8 @@ export function OnboardingModal({
         const res = await desktopAPI.ParseOnboardInput(trimmed);
         if (!cancelled) {
           setParsed(res);
-          if (!pasteName.trim() && res.server_addr) {
-            setPasteName(res.server_addr);
+          if (res.server_addr) {
+            setPasteName((prev) => (prev.trim() ? prev : res.server_addr));
           }
         }
       } catch (err) {
@@ -116,7 +130,7 @@ export function OnboardingModal({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [rawInput, tab, open, pasteName]);
+  }, [rawInput, tab, open]);
 
   const runDetectExisting = async () => {
     setDetecting(true);
@@ -141,6 +155,19 @@ export function OnboardingModal({
   }, [open, tab, existing, detecting]);
 
   if (!open) return null;
+
+  const isPlaceholderPaste = rawInput.trim() === SAMPLE_TOML.trim();
+  const manualPortNum = Number(manualPort);
+  const canConfirm =
+    !submitting &&
+    (tab === 'paste'
+      ? !parsing && Boolean(parsed?.server_addr) && !isPlaceholderPaste
+      : tab === 'existing'
+        ? !detecting && Boolean(existing?.found)
+        : Boolean(manualAddr.trim()) &&
+          Number.isInteger(manualPortNum) &&
+          manualPortNum >= 1 &&
+          manualPortNum <= 65535);
 
   const handleConfirm = async () => {
     setError('');
@@ -223,14 +250,14 @@ export function OnboardingModal({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 bg-black/50 grid place-items-center p-4"
-      onClick={() => !submitting && onClose()}
+    <Modal
+      open={open}
+      onClose={onClose}
+      closeDisabled={submitting}
+      title="30 秒极速接入 OpenNoFrp 节点"
+      maxWidthClass="max-w-xl"
     >
-      <div
-        className="w-full max-w-xl max-h-[90vh] overflow-y-auto surface-card rounded-2xl p-5 sm:p-6 space-y-4 shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
-      >
+      <div className="space-y-4">
         <div className="flex items-start justify-between gap-3">
           <div>
             <h2 className="text-base font-semibold">30 秒极速接入 OpenNoFrp 节点</h2>
@@ -324,7 +351,7 @@ export function OnboardingModal({
               rows={5}
               value={rawInput}
               onChange={(e) => setRawInput(e.target.value)}
-              placeholder={`[server]\naddr = "120.26.183.14"\nport = 17000\ntoken = "onfr_reg_..."\nfingerprint = "SHA256:..."`}
+              placeholder={`[server]\naddr = "203.0.113.10"\nport = 17000\ntoken = "onfr_reg_..."\nfingerprint = "SHA256:..."`}
               className="w-full mono text-xs input-field rounded-xl p-3 resize-y"
             />
 
@@ -598,7 +625,7 @@ export function OnboardingModal({
           </label>
           <button
             type="button"
-            disabled={submitting}
+            disabled={!canConfirm}
             onClick={handleConfirm}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg btn-primary font-medium cursor-pointer shrink-0"
           >
@@ -607,6 +634,6 @@ export function OnboardingModal({
           </button>
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }

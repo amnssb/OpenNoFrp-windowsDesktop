@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { TrafficSample } from '../types';
 import { formatRate } from '../lib/format';
 
@@ -33,6 +33,7 @@ function niceCeiling(maxVal: number): number {
 export function TrafficChart({ samples, resolvedTheme }: TrafficChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const fallbackTsRef = useRef<number>(Math.floor(Date.now() / 1000));
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
@@ -42,19 +43,40 @@ export function TrafficChart({ samples, resolvedTheme }: TrafficChartProps) {
     const ro = new ResizeObserver((entries) => {
       const rect = entries[0]?.contentRect;
       if (rect) {
-        setSize({ width: rect.width, height: rect.height });
+        setSize((prev) =>
+          prev.width === rect.width && prev.height === rect.height
+            ? prev
+            : { width: rect.width, height: rect.height },
+        );
       }
     });
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
 
+  const themeColors = useMemo(() => {
+    if (typeof document === 'undefined') {
+      return {
+        borderColor: '#334155',
+        mutedColor: '#94a3b8',
+        chartIn: '#345ee7',
+        chartOut: '#06b6d4',
+      };
+    }
+    const cs = getComputedStyle(document.documentElement);
+    return {
+      borderColor: cs.getPropertyValue('--border').trim() || '#334155',
+      mutedColor: cs.getPropertyValue('--muted-foreground').trim() || '#94a3b8',
+      chartIn: cs.getPropertyValue('--chart-1').trim() || '#345ee7',
+      chartOut: cs.getPropertyValue('--chart-2').trim() || '#06b6d4',
+    };
+  }, [resolvedTheme]);
+
   // Ensure at least 20 visual points for a calm horizontal grid even on initial connect
-  const normalized: TrafficSample[] = (() => {
+  const normalized: TrafficSample[] = useMemo(() => {
     if (samples.length >= 2) return samples.slice(-60);
-    const now = Math.floor(Date.now() / 1000);
     const base = samples[0] ?? {
-      timestamp: now,
+      timestamp: fallbackTsRef.current,
       bytes_in: 0,
       bytes_out: 0,
       rate_in_bps: 0,
@@ -67,25 +89,25 @@ export function TrafficChart({ samples, resolvedTheme }: TrafficChartProps) {
       rate_in_bps: i === 19 ? base.rate_in_bps : 0,
       rate_out_bps: i === 19 ? base.rate_out_bps : 0,
     }));
-  })();
+  }, [samples]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || size.width <= 0 || size.height <= 0) return;
 
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.max(1, Math.floor(size.width * dpr));
-    canvas.height = Math.max(1, Math.floor(size.height * dpr));
+    const targetW = Math.max(1, Math.floor(size.width * dpr));
+    const targetH = Math.max(1, Math.floor(size.height * dpr));
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
 
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const cs = getComputedStyle(document.documentElement);
-    const borderColor = cs.getPropertyValue('--border').trim() || '#334155';
-    const mutedColor = cs.getPropertyValue('--muted-foreground').trim() || '#94a3b8';
-    const chartIn = cs.getPropertyValue('--chart-1').trim() || '#345ee7';
-    const chartOut = cs.getPropertyValue('--chart-2').trim() || '#06b6d4';
+    const { borderColor, mutedColor, chartIn, chartOut } = themeColors;
 
     const w = size.width;
     const h = size.height;
@@ -204,7 +226,7 @@ export function TrafficChart({ samples, resolvedTheme }: TrafficChartProps) {
       drawDot(s.rate_in_bps, chartIn);
       drawDot(s.rate_out_bps, chartOut);
     }
-  }, [normalized, size, resolvedTheme, hoverIdx]);
+  }, [normalized, size, resolvedTheme, themeColors, hoverIdx]);
 
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     const rect = containerRef.current?.getBoundingClientRect();

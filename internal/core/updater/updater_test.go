@@ -25,6 +25,38 @@ func TestFindMatchingAssetExcludesArchives(t *testing.T) {
 	if got := info.FindMatchingAsset("opennofrp-server", assets[:2]); got != "" {
 		t.Fatalf("selected non-binary asset: %s", got)
 	}
+
+	desktopName := fmt.Sprintf("opennofrp-desktop-%s-%s", runtime.GOOS, runtime.GOARCH)
+	if runtime.GOOS == "windows" {
+		desktopName += ".exe"
+	}
+	desktopAssets := []ReleaseAsset{
+		{Name: desktopName + ".zip", BrowserDownloadURL: "archive"},
+		{Name: desktopName, BrowserDownloadURL: "desktop-binary"},
+	}
+	if got := info.FindMatchingAsset("opennofrp-desktop", desktopAssets); got != "desktop-binary" {
+		t.Fatalf("selected desktop asset: %s, want desktop-binary", got)
+	}
+}
+
+func TestGitHubRepoAndWindowsServiceName(t *testing.T) {
+	if GitHubRepo != "amnssb/OpenNoFrp-windowsDesktop" {
+		t.Fatalf("GitHubRepo = %q, want amnssb/OpenNoFrp-windowsDesktop", GitHubRepo)
+	}
+	tests := []struct {
+		component string
+		want      string
+	}{
+		{"opennofrp-desktop", WindowsClientServiceName},
+		{"opennofrp-client", WindowsClientServiceName},
+		{"opennofrp-server", WindowsServerServiceName},
+		{"unknown", ""},
+	}
+	for _, tt := range tests {
+		if got := WindowsServiceName(tt.component); got != tt.want {
+			t.Errorf("WindowsServiceName(%q) = %q, want %q", tt.component, got, tt.want)
+		}
+	}
 }
 
 func TestCompareVersions(t *testing.T) {

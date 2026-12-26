@@ -201,3 +201,58 @@ func TestLocalIPC_HTTPAndSSE(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalIPCSecurityDescriptorAndPeerProcessInfo(t *testing.T) {
+	if want := "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"; LocalIPCSecurityDescriptor != want {
+		t.Fatalf("LocalIPCSecurityDescriptor = %q, want %q", LocalIPCSecurityDescriptor, want)
+	}
+	if runtime.GOOS != "windows" {
+		if _, _, err := PeerProcessInfo(nil); err != ErrUnsupportedPlatform {
+			t.Fatalf("PeerProcessInfo(nil) on non-windows = %v, want ErrUnsupportedPlatform", err)
+		}
+		return
+	}
+
+	ipcAddr := fmt.Sprintf(`\\.\pipe\opennofrp-peer-test-%d`, time.Now().UnixNano())
+	ln, err := ListenLocalIPC(ipcAddr)
+	if err != nil {
+		t.Fatalf("ListenLocalIPC(%q) error: %v", ipcAddr, err)
+	}
+	defer ln.Close()
+
+	type peerResult struct {
+		pid     uint32
+		exePath string
+		err     error
+	}
+	resCh := make(chan peerResult, 1)
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			resCh <- peerResult{err: acceptErr}
+			return
+		}
+		defer conn.Close()
+		pid, exePath, peerErr := PeerProcessInfo(conn)
+		resCh <- peerResult{pid: pid, exePath: exePath, err: peerErr}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	clientConn, err := DialLocalIPC(ctx, ipcAddr)
+	if err != nil {
+		t.Fatalf("DialLocalIPC error: %v", err)
+	}
+	defer clientConn.Close()
+
+	res := <-resCh
+	if res.err != nil {
+		t.Fatalf("PeerProcessInfo failed: %v", res.err)
+	}
+	if res.pid != uint32(os.Getpid()) {
+		t.Fatalf("PeerProcessInfo pid = %d, want %d", res.pid, os.Getpid())
+	}
+	if res.exePath == "" {
+		t.Fatal("PeerProcessInfo exePath is empty")
+	}
+}

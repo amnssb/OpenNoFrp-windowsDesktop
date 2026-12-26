@@ -1,14 +1,21 @@
 package updater
 
 import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestReleaseScriptsAreLFNormalized(t *testing.T) {
@@ -176,4 +183,103 @@ func TestCreateSecureTempDirPreferenceAndFallback(t *testing.T) {
 	if filepath.Dir(dir3) != envDir {
 		t.Fatalf("expected env override dir under %q, got %q", envDir, dir3)
 	}
+}
+
+func TestFetchVerifiedDigest_ManifestWithoutGH(t *testing.T) {
+	content := []byte("desktop-binary-payload")
+	asset := "opennofrp-desktop-windows-amd64.exe"
+	manifest := fmt.Sprintf("%x %d %s\n", sha256.Sum256(content), len(content), asset)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/release-manifest.txt":
+			_, _ = w.Write([]byte(manifest))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	digest, err := fetchVerifiedDigestWithConfig(ctx, srv.URL, "v1.0.0", asset, "", "", false, "gh")
+	if err != nil {
+		t.Fatalf("fetchVerifiedDigestWithConfig failed without gh: %v", err)
+	}
+	binPath := filepath.Join(t.TempDir(), asset)
+	if err := os.WriteFile(binPath, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := digest.verify(binPath); err != nil {
+		t.Fatalf("digest.verify failed: %v", err)
+	}
+}
+
+func TestFetchVerifiedDigest_SHA256SumsAndEd25519(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub)
+
+	content := []byte("desktop-binary-via-sha256sums")
+	asset := "opennofrp-desktop-windows-amd64.exe"
+	sums := fmt.Sprintf("%x  %s\n", sha256.Sum256(content), asset)
+	sig := ed25519.Sign(priv, []byte(sums))
+
+	t.Run("valid SHA256SUMS.txt + Ed25519 signature via mirror fallback", func(t *testing.T) {
+		directSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		}))
+		defer directSrv.Close()
+
+		mirrorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/SHA256SUMS.txt"):
+				_, _ = w.Write([]byte(sums))
+			case strings.HasSuffix(r.URL.Path, "/SHA256SUMS.txt.sig"):
+				_, _ = w.Write(sig)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer mirrorSrv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		digest, err := fetchVerifiedDigestWithConfig(ctx, directSrv.URL, "v1.0.0", asset, mirrorSrv.URL+"/", pubHex, false, "gh")
+		if err != nil {
+			t.Fatalf("fetchVerifiedDigestWithConfig failed: %v", err)
+		}
+		binPath := filepath.Join(t.TempDir(), asset)
+		if err := os.WriteFile(binPath, content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := digest.verify(binPath); err != nil {
+			t.Fatalf("digest.verify failed: %v", err)
+		}
+	})
+
+	t.Run("rejects tampered Ed25519 signature", func(t *testing.T) {
+		badSig := append([]byte(nil), sig...)
+		badSig[0] ^= 0xff
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/SHA256SUMS.txt":
+				_, _ = w.Write([]byte(sums))
+			case "/SHA256SUMS.txt.sig":
+				_, _ = w.Write(badSig)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := fetchVerifiedDigestWithConfig(ctx, srv.URL, "v1.0.0", asset, "", pubHex, false, "gh"); err == nil {
+			t.Fatal("expected error for tampered Ed25519 signature")
+		}
+	})
 }

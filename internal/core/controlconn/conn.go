@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"os"
 	"strconv"
@@ -184,10 +185,36 @@ func (c *Client) Run(ctx context.Context) {
 	if maxSec < minSec {
 		maxSec = minSec
 	}
-	c.runReconnectLoop(ctx, c.runOnce, time.Duration(minSec)*time.Second, time.Duration(maxSec)*time.Second)
+	_ = c.runReconnectLoop(ctx, c.runOnce, time.Duration(minSec)*time.Second, time.Duration(maxSec)*time.Second)
 }
 
-func (c *Client) runReconnectLoop(ctx context.Context, connect func(context.Context) error, minBackoff, maxBackoff time.Duration) {
+func jitterBackoff(d, minBackoff, maxBackoff time.Duration) time.Duration {
+	if d <= 0 {
+		return minBackoff
+	}
+	// Apply ±20% jitter: multiplier in [0.8, 1.2).
+	factor := 0.8 + rand.Float64()*0.4
+	jittered := time.Duration(float64(d) * factor)
+	if jittered < minBackoff {
+		return minBackoff
+	}
+	if jittered > maxBackoff {
+		return maxBackoff
+	}
+	return jittered
+}
+
+func (c *Client) canReRegister(err error) bool {
+	if c.Cfg == nil || strings.TrimSpace(c.Cfg.Server.Token) == "" {
+		return false
+	}
+	if strings.Contains(err.Error(), "registration rejected") {
+		return false
+	}
+	return true
+}
+
+func (c *Client) runReconnectLoop(ctx context.Context, connect func(context.Context) error, minBackoff, maxBackoff time.Duration) error {
 	defer c.emitState("stopped", "")
 
 	if minBackoff <= 0 {
@@ -201,7 +228,7 @@ func (c *Client) runReconnectLoop(ctx context.Context, connect func(context.Cont
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return ctx.Err()
 		default:
 		}
 
@@ -211,10 +238,22 @@ func (c *Client) runReconnectLoop(ctx context.Context, connect func(context.Cont
 			backoff = minBackoff
 		}
 		if ctx.Err() != nil {
-			return
+			return ctx.Err()
 		}
 		if err != nil {
-			c.log().Warn("control connection failed, will retry", "error", err, "retry_in", backoff)
+			if errors.Is(err, ErrTofuRejected) {
+				c.log().Error("control connection stopped: server certificate rejected", "error", err)
+				return err
+			}
+			if errors.Is(err, ErrAuthFailed) && !c.canReRegister(err) {
+				c.log().Error("control connection stopped: unrecoverable authentication failure", "error", err)
+				return err
+			}
+		}
+
+		wait := jitterBackoff(backoff, minBackoff, maxBackoff)
+		if err != nil {
+			c.log().Warn("control connection failed, will retry", "error", err, "retry_in", wait)
 			if !errors.Is(err, ErrAuthFailed) && !errors.Is(err, ErrTofuRejected) {
 				c.emitState("reconnecting", err.Error())
 			}
@@ -224,8 +263,8 @@ func (c *Client) runReconnectLoop(ctx context.Context, connect func(context.Cont
 
 		select {
 		case <-ctx.Done():
-			return
-		case <-time.After(backoff):
+			return ctx.Err()
+		case <-time.After(wait):
 		}
 
 		backoff *= 2
@@ -328,7 +367,7 @@ func (c *Client) runOnce(ctx context.Context) error {
 
 	conn := net.Conn(tlsConn)
 
-	serverVersion, clientID, caps, err := c.handshakeOrRegister(conn, addr)
+	serverVersion, clientID, caps, err := c.handshakeOrRegister(conn, addr, peerFP)
 	if err != nil {
 		return err
 	}
@@ -376,7 +415,7 @@ func (c *Client) runOnce(ctx context.Context) error {
 // 前导交互。如果本机尚无持久化的凭据，它会执行一次性注册交换（注册 token ->
 // 永久 client_id/client_secret），通过 OnCredentials 将其持久化，并立即使用
 // 这些凭据重新进行握手。
-func (c *Client) handshakeOrRegister(conn net.Conn, addr string) (string, string, []string, error) {
+func (c *Client) handshakeOrRegister(conn net.Conn, addr, peerFP string) (string, string, []string, error) {
 	configPath := c.resolvedConfigPath()
 	credsPath := config.CredentialsPath(configPath)
 
@@ -415,6 +454,7 @@ func (c *Client) handshakeOrRegister(conn net.Conn, addr string) (string, string
 		newCreds := config.Credentials{
 			ClientID:     rresp.ClientID,
 			ClientSecret: rresp.ClientSecret,
+			Fingerprint:  peerFP,
 		}
 		if err := config.SaveCredentials(credsPath, newCreds); err != nil {
 			return "", "", nil, err

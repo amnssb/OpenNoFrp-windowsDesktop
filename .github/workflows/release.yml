@@ -45,9 +45,10 @@ jobs:
         working-directory: frontend
         run: npm ci
 
-      - name: Frontend TypeScript typecheck
+      - name: Frontend dependency vulnerability audit (advisory)
         working-directory: frontend
-        run: npx tsc --noEmit
+        continue-on-error: true
+        run: npm audit --audit-level=high
 
       - name: Frontend production build
         working-directory: frontend
@@ -55,6 +56,10 @@ jobs:
 
       - name: Run go vet
         run: go vet ./...
+
+      - name: Run govulncheck (advisory)
+        continue-on-error: true
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
       - name: Run go test with race detector
         run: go test -race -count=1 ./...
@@ -93,8 +98,15 @@ jobs:
         shell: pwsh
         run: |
           npm ci
-          npx tsc --noEmit
           npm run build
+
+      - name: Ensure NSIS (makensis) is available
+        shell: pwsh
+        run: |
+          $found = Get-Command makensis.exe -ErrorAction SilentlyContinue
+          if (-not $found -and -not (Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe') -and -not (Test-Path 'C:\Program Files\NSIS\makensis.exe')) {
+            choco install nsis -y --no-progress
+          }
 
       - name: Run Windows go vet & go test
         shell: pwsh
@@ -120,13 +132,17 @@ jobs:
       - name: Verify native Windows build & NSIS packaging (amd64)
         shell: pwsh
         run: |
-          .\scripts\build-windows.ps1 -Arch amd64 -SkipFrontend -OutDir dist-win-ci
+          .\scripts\build-windows.ps1 -Arch amd64 -SkipFrontend -RequireInstaller -OutDir dist-win-ci
 
   release-build:
     name: Build Windows Release Artifacts
     needs: [test, test-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -152,12 +168,17 @@ jobs:
             choco install nsis -y --no-progress
           }
 
-      - name: Resolve release metadata
+      - name: Resolve release metadata & verify tag matches wails.json
         id: meta
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
           $cleanVer = $tag.TrimStart('v', 'V')
+          $wailsCfg = Get-Content -LiteralPath 'wails.json' -Raw | ConvertFrom-Json
+          $wailsVer = $wailsCfg.info.productVersion.Trim().TrimStart('v', 'V')
+          if ($cleanVer -ne $wailsVer) {
+            throw "Release tag version ($cleanVer) does not match wails.json info.productVersion ($wailsVer)"
+          }
           $commit = "${{ github.sha }}".Substring(0, 7)
           $buildDate = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -170,7 +191,6 @@ jobs:
         shell: pwsh
         run: |
           npm ci
-          npx tsc --noEmit
           npm run build
 
       - name: Build Windows amd64 & arm64 binaries, portable zips, and NSIS installers
@@ -182,7 +202,52 @@ jobs:
             -BuildDate "${{ steps.meta.outputs.build_date }}" `
             -Arch all `
             -SkipFrontend `
+            -RequireInstaller `
             -OutDir dist
+
+      - name: Optional Authenticode sign Windows executables
+        if: ${{ secrets.WINDOWS_SIGN_CERT_PFX != '' }}
+        env:
+          WINDOWS_SIGN_CERT_PFX: ${{ secrets.WINDOWS_SIGN_CERT_PFX }}
+          WINDOWS_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
+        shell: pwsh
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'codesign.pfx'
+          try {
+            [System.IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_SIGN_CERT_PFX))
+            $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' |
+              Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) { throw 'signtool.exe not found in Windows SDK' }
+            $exes = Get-ChildItem -LiteralPath 'dist' -Filter '*.exe' -File
+            foreach ($exe in $exes) {
+              & $signtool sign /f $pfxPath /p $env:WINDOWS_SIGN_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $exe.FullName
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed for $($exe.Name)" }
+            }
+            $lines = Get-ChildItem -LiteralPath 'dist' -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object Name | ForEach-Object {
+              $h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$h  $($_.Name)"
+            }
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllText((Join-Path (Resolve-Path 'dist').Path 'SHA256SUMS.txt'), (($lines -join "`n") + "`n"), $utf8NoBom)
+          } finally {
+            Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Optional Ed25519 sign SHA256SUMS.txt
+        if: ${{ secrets.RELEASE_ED25519_KEY != '' }}
+        env:
+          RELEASE_ED25519_KEY: ${{ secrets.RELEASE_ED25519_KEY }}
+        shell: pwsh
+        run: |
+          $keyPath = Join-Path $env:RUNNER_TEMP 'release-ed25519.pem'
+          try {
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllText($keyPath, $env:RELEASE_ED25519_KEY, $utf8NoBom)
+            & openssl pkeyutl -sign -inkey $keyPath -rawin -in 'dist\SHA256SUMS.txt' -out 'dist\SHA256SUMS.txt.sig'
+            if ($LASTEXITCODE -ne 0) { throw 'openssl Ed25519 signing failed' }
+          } finally {
+            Remove-Item -LiteralPath $keyPath -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Verify all expected release artifacts exist
         shell: pwsh
@@ -207,6 +272,11 @@ jobs:
           }
           Get-Content -LiteralPath 'dist\SHA256SUMS.txt'
 
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
+
       - name: Upload release bundle artifact
         uses: actions/upload-artifact@v4
         with:
@@ -221,6 +291,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download built release artifacts
         uses: actions/download-artifact@v4

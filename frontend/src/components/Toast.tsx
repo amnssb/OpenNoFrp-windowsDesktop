@@ -4,13 +4,18 @@ import type { ToastItem } from '../types';
 interface ToastStackProps {
   items: ToastItem[];
   onDismiss: (id: number) => void;
+  onPause?: (id: number) => void;
+  onResume?: (id: number) => void;
 }
 
-export function ToastStack({ items, onDismiss }: ToastStackProps) {
+export function ToastStack({ items, onDismiss, onPause, onResume }: ToastStackProps) {
   if (items.length === 0) return null;
 
   return (
-    <div className="fixed bottom-4 right-4 z-[80] flex flex-col gap-2 max-w-sm w-full pointer-events-none">
+    <div
+      aria-live="polite"
+      className="fixed bottom-4 right-4 z-[80] flex flex-col gap-2 max-w-sm w-full pointer-events-none"
+    >
       {items.map((item) => {
         const icon =
           item.kind === 'success' ? (
@@ -26,7 +31,10 @@ export function ToastStack({ items, onDismiss }: ToastStackProps) {
         return (
           <div
             key={item.id}
-            className="pointer-events-auto surface-card rounded-xl px-3.5 py-2.5 shadow-xl flex items-start gap-2.5 text-xs animate-in fade-in slide-in-from-bottom-2"
+            role={item.kind === 'error' ? 'alert' : 'status'}
+            onMouseEnter={() => onPause?.(item.id)}
+            onMouseLeave={() => onResume?.(item.id)}
+            className="pointer-events-auto surface-card rounded-xl px-3.5 py-2.5 shadow-xl flex items-start gap-2.5 text-xs toast-enter"
           >
             {icon}
             <div className="flex-1 text-[var(--foreground)] leading-relaxed break-words">

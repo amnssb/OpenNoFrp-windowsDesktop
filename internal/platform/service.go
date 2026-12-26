@@ -45,9 +45,12 @@ func normalizeServiceName(name string) string {
 // BuildServiceArgs constructs the CLI argument list passed to the registered Windows service binary.
 // When opts.RunAsDaemon is true, it prepends the "daemon" subcommand.
 func BuildServiceArgs(opts ServiceInstallOptions) []string {
-	args := make([]string, 0, 5)
+	args := make([]string, 0, 7)
 	if opts.RunAsDaemon {
 		args = append(args, "daemon")
+	}
+	if svcName := strings.TrimSpace(opts.Name); svcName != "" && !strings.EqualFold(svcName, DefaultServiceName) {
+		args = append(args, "-name", svcName)
 	}
 	if cfg := strings.TrimSpace(opts.ConfigPath); cfg != "" {
 		args = append(args, "-c", cfg)

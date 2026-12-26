@@ -6,10 +6,10 @@ import {
   Network,
   ScrollText,
   Settings,
-  X,
 } from 'lucide-react';
 import type { OverviewStatus, PageId, UpdateCheckInfo } from '../types';
 import { serviceStateMeta } from '../lib/format';
+import { useStreamConnected } from '../lib/liveStore';
 
 interface SidebarProps {
   activePage: PageId;
@@ -18,9 +18,11 @@ interface SidebarProps {
   warningCount: number;
   checkingUpdate: boolean;
   updateInfo: UpdateCheckInfo | null;
-  mobileOpen: boolean;
+  streamConnected?: boolean;
+  backendOffline?: boolean;
+  mobileOpen?: boolean;
   onSelectPage: (page: PageId) => void;
-  onCloseMobile: () => void;
+  onCloseMobile?: () => void;
   onCheckUpdate: () => void;
 }
 
@@ -49,11 +51,14 @@ export function Sidebar({
   warningCount,
   checkingUpdate,
   updateInfo,
-  mobileOpen,
+  streamConnected,
+  backendOffline = false,
   onSelectPage,
   onCloseMobile,
   onCheckUpdate,
 }: SidebarProps) {
+  const storeStreamConnected = useStreamConnected();
+  const isLive = (streamConnected ?? storeStreamConnected) && !backendOffline;
   const svc = overview?.service;
   const svcMeta = serviceStateMeta(svc?.state);
   const clientVersion = overview?.client_version || 'dev';
@@ -78,9 +83,20 @@ export function Sidebar({
       );
     }
     if (id === 'logs') {
-      return (
-        <span className="mono text-[10px] tracking-wide text-[var(--muted-foreground)]">
+      return isLive ? (
+        <span
+          className="inline-flex items-center gap-1 mono text-[10px] tracking-wide text-[var(--success)]"
+          title="实时日志流已连接"
+        >
+          <span className="w-1.5 h-1.5 rounded-full bg-[var(--success)]" />
           LIVE
+        </span>
+      ) : (
+        <span
+          className="mono text-[10px] tracking-wide text-[var(--muted-foreground)]"
+          title="实时日志流未连接"
+        >
+          离线
         </span>
       );
     }
@@ -102,9 +118,10 @@ export function Sidebar({
                 <button
                   key={item.id}
                   type="button"
+                  aria-current={active ? 'page' : undefined}
                   onClick={() => {
                     onSelectPage(item.id);
-                    onCloseMobile();
+                    onCloseMobile?.();
                   }}
                   className={`nav-item w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-sm cursor-pointer ${
                     active ? 'active' : 'text-[var(--foreground)]'
@@ -133,9 +150,10 @@ export function Sidebar({
                 <button
                   key={item.id}
                   type="button"
+                  aria-current={active ? 'page' : undefined}
                   onClick={() => {
                     onSelectPage(item.id);
-                    onCloseMobile();
+                    onCloseMobile?.();
                   }}
                   className={`nav-item w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-sm cursor-pointer ${
                     active ? 'active' : 'text-[var(--foreground)]'
@@ -181,8 +199,14 @@ export function Sidebar({
             </span>
             <button
               type="button"
-              onClick={onCheckUpdate}
-              disabled={checkingUpdate}
+              onClick={() => {
+                if (updateInfo?.has_update) {
+                  onSelectPage('settings');
+                } else {
+                  onCheckUpdate();
+                }
+              }}
+              disabled={checkingUpdate && !updateInfo?.has_update}
               className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--primary)] hover:underline cursor-pointer disabled:opacity-60"
             >
               {checkingUpdate ? (
@@ -205,37 +229,8 @@ export function Sidebar({
   );
 
   return (
-    <>
-      <aside className="hidden md:flex w-56 shrink-0 flex-col bg-[var(--sidebar)] border-r border-[var(--border)] p-3">
-        {navContent}
-      </aside>
-
-      {mobileOpen && (
-        <div
-          className="md:hidden fixed inset-0 top-12 z-40 bg-black/45 flex"
-          onClick={onCloseMobile}
-        >
-          <div
-            className="w-60 h-full bg-[var(--sidebar)] border-r border-[var(--border)] p-3 flex flex-col shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between px-2 pb-2 mb-2 border-b border-[var(--border)]">
-              <span className="text-xs font-semibold text-[var(--muted-foreground)]">
-                导航菜单
-              </span>
-              <button
-                type="button"
-                onClick={onCloseMobile}
-                className="p-1 rounded-md text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer"
-                aria-label="关闭导航"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="flex-1 min-h-0">{navContent}</div>
-          </div>
-        </div>
-      )}
-    </>
+    <aside className="flex w-56 shrink-0 flex-col bg-[var(--sidebar)] border-r border-[var(--border)] p-3">
+      {navContent}
+    </aside>
   );
 }

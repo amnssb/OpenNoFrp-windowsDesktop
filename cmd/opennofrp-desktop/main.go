@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -13,11 +14,11 @@ import (
 	"syscall"
 	"time"
 
-	"opennofrp-windowsdesktop/frontend"
 	"opennofrp-windowsdesktop/internal/app"
 	"opennofrp-windowsdesktop/internal/core/config"
 	"opennofrp-windowsdesktop/internal/core/updater"
 	"opennofrp-windowsdesktop/internal/core/version"
+	"opennofrp-windowsdesktop/internal/core/winsec"
 	"opennofrp-windowsdesktop/internal/platform"
 )
 
@@ -43,21 +44,25 @@ func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "version", "-v", "--version":
+			attachParentConsole()
 			fmt.Println(version.String("opennofrp-desktop"))
 			return
 		case "daemon":
+			attachParentConsole()
 			if err := runDaemonCommand(os.Args[2:]); err != nil {
 				fmt.Fprintf(os.Stderr, "opennofrp-desktop daemon: %v\n", err)
 				os.Exit(1)
 			}
 			return
 		case "service":
+			attachParentConsole()
 			if err := runServiceCommand(os.Args[2:]); err != nil {
 				fmt.Fprintf(os.Stderr, "opennofrp-desktop service: %v\n", err)
 				os.Exit(1)
 			}
 			return
 		case "update":
+			attachParentConsole()
 			if err := runUpdateCommand(os.Args[2:]); err != nil {
 				fmt.Fprintf(os.Stderr, "opennofrp-desktop update: %v\n", err)
 				os.Exit(1)
@@ -70,12 +75,14 @@ func main() {
 			}
 			return
 		case "dev-server":
+			attachParentConsole()
 			if err := runDevServerCommand(os.Args[2:]); err != nil {
 				fmt.Fprintf(os.Stderr, "opennofrp-desktop dev-server: %v\n", err)
 				os.Exit(1)
 			}
 			return
 		case "-h", "--help", "help":
+			attachParentConsole()
 			printUsage()
 			return
 		}
@@ -113,6 +120,7 @@ func runDaemonCommand(args []string) error {
 	serviceName := fs.String("name", platform.DefaultServiceName, "Windows SCM service name")
 	logLevel := fs.String("log-level", "info", "Daemon log level (debug, info, warn, error)")
 	logFile := fs.String("log-file", "", "Optional rotating log file path")
+	allowRemoteUpdate := fs.Bool("allow-remote-update", false, "Allow server-triggered remote self-update")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -147,16 +155,34 @@ func runDaemonCommand(args []string) error {
 		LogFile:     resolvedLogFile,
 		AlsoStdout:  !isWinSvc,
 		ServiceName: *serviceName,
+		DefaultMode: app.RuntimeModeService,
 		SvcMgr:      svcMgr,
 	}
+	remoteUpdateEnabled := *allowRemoteUpdate || strings.TrimSpace(os.Getenv("OPENNOFRP_ALLOW_REMOTE_UPDATE")) == "1"
 	if isWinSvc {
 		svcNameCopy := *serviceName
 		stateDirCopy := resolvedState
-		engOpts.UpdateFn = func(ctx context.Context) (updater.Result, error) {
-			return updater.SelfUpdateWithResult(ctx, "opennofrp-client")
+		if remoteUpdateEnabled {
+			engOpts.UpdateFn = func(ctx context.Context) (updater.Result, error) {
+				return updater.SelfUpdateWithResult(ctx, "opennofrp-desktop")
+			}
 		}
 		engOpts.RestartFn = func() error {
 			return triggerDetachedServiceRestart(svcNameCopy, stateDirCopy)
+		}
+	}
+
+	bootCfg := resolvedCfg
+	if activeRaw, err := os.ReadFile(filepath.Join(resolvedState, "active-profile.json")); err == nil {
+		var meta struct {
+			ConfigPath string `json:"config_path"`
+		}
+		if json.Unmarshal(activeRaw, &meta) == nil && strings.TrimSpace(meta.ConfigPath) != "" {
+			if ok, pathErr := winsec.IsPathWithinDir(meta.ConfigPath, resolvedState); pathErr == nil && ok {
+				if info, statErr := os.Stat(meta.ConfigPath); statErr == nil && !info.IsDir() {
+					bootCfg = meta.ConfigPath
+				}
+			}
 		}
 	}
 
@@ -170,7 +196,12 @@ func runDaemonCommand(args []string) error {
 		}
 
 		srv := &http.Server{
-			Handler:           app.NewLocalIPCServer(engine, svcMgr),
+			Handler: app.NewLocalIPCServerWithOptions(engine, svcMgr, app.LocalIPCServerOptions{
+				AllowedStateDir:   resolvedState,
+				AllowedConfigPath: resolvedCfg,
+				RequirePeerCheck:  true,
+			}),
+			ConnContext:       app.WithIPCConnContext,
 			ReadHeaderTimeout: 10 * time.Second,
 		}
 
@@ -181,7 +212,7 @@ func runDaemonCommand(args []string) error {
 
 		engine.Logger().Info("opennofrp-desktop daemon listening",
 			"ipc", *ipcAddr,
-			"config", resolvedCfg,
+			"config", bootCfg,
 			"state_dir", resolvedState,
 			"windows_service", isWinSvc,
 		)
@@ -194,10 +225,10 @@ func runDaemonCommand(args []string) error {
 		}
 
 		// Auto-start tunnel if client.toml already exists and is valid.
-		if info, statErr := os.Stat(resolvedCfg); statErr == nil && !info.IsDir() {
-			if startErr := engine.StartTunnel(resolvedCfg, resolvedState); startErr != nil {
+		if info, statErr := os.Stat(bootCfg); statErr == nil && !info.IsDir() {
+			if startErr := engine.StartTunnel(bootCfg, resolvedState); startErr != nil {
 				engine.Logger().Warn("daemon did not auto-start tunnel; waiting for UI configuration",
-					"config", resolvedCfg, "error", startErr)
+					"config", bootCfg, "error", startErr)
 			}
 		}
 
@@ -231,67 +262,11 @@ func runDaemonCommand(args []string) error {
 
 func runUpdateCommand(args []string) error {
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
-	component := fs.String("component", "opennofrp-client", "Upstream release component name")
+	component := fs.String("component", "opennofrp-desktop", "Upstream release component name")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return updater.SelfUpdate(ctx, *component)
-}
-
-func runDevServerCommand(args []string) error {
-	fs := flag.NewFlagSet("dev-server", flag.ContinueOnError)
-	addr := fs.String("addr", "127.0.0.1:18492", "HTTP listen address for dev/preview bridge")
-	storeDir := fs.String("store-dir", "", "Optional desktop store directory override")
-	ipcAddr := fs.String("ipc", "", "Optional local daemon IPC address override")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-
-	application, err := app.NewApp(app.AppOptions{
-		StoreDir: *storeDir,
-		IPCAddr:  *ipcAddr,
-	})
-	if err != nil {
-		return err
-	}
-	return runDevServer(application, *addr)
-}
-
-func runDevServer(application *app.App, addr string) error {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	application.Startup(ctx, nil, nil)
-	defer application.Shutdown(context.Background())
-
-	srv := &http.Server{
-		Addr:              addr,
-		Handler:           app.NewHTTPBridge(application, frontend.Assets()),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-
-	errCh := make(chan error, 1)
-	go func() {
-		fmt.Printf("[OpenNoFrp Desktop] Preview server listening at http://%s\n", addr)
-		errCh <- srv.ListenAndServe()
-	}()
-
-	select {
-	case <-ctx.Done():
-		fmt.Println("\n[OpenNoFrp Desktop] Shutting down preview server...")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
-		if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return err
-		}
-		return nil
-	case err := <-errCh:
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
-		}
-		return err
-	}
 }

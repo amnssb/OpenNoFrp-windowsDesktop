@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -13,13 +13,17 @@ import {
   Square,
   Trash2,
 } from 'lucide-react';
-import type { EnvDiagnosticsReport, ServiceStatus } from '../types';
+import type { EnvDiagnosticsReport, OverviewStatus, ServiceStatus } from '../types';
 import { desktopAPI } from '../lib/bridge';
 import { extractErrorMessage, serviceStateMeta } from '../lib/format';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 
 interface DiagnosticsPageProps {
   service: ServiceStatus | null;
+  report: EnvDiagnosticsReport | null;
+  onReportChange: (report: EnvDiagnosticsReport) => void;
   onServiceUpdate: (svc: ServiceStatus) => void;
+  onRefreshOverview: () => Promise<OverviewStatus | undefined>;
   onNotify: (kind: 'success' | 'error' | 'info' | 'warning', message: string) => void;
 }
 
@@ -31,7 +35,10 @@ function parentDir(filePath: string | undefined): string {
 
 export function DiagnosticsPage({
   service,
+  report,
+  onReportChange,
   onServiceUpdate,
+  onRefreshOverview,
   onNotify,
 }: DiagnosticsPageProps) {
   const [installDir, setInstallDir] = useState(
@@ -39,45 +46,56 @@ export function DiagnosticsPage({
   );
   const [dataDir, setDataDir] = useState(() => service?.state_dir || '');
   const [svcBusy, setSvcBusy] = useState<string | null>(null);
-  const [confirmUninstall, setConfirmUninstall] = useState(false);
-
-  const [report, setReport] = useState<EnvDiagnosticsReport | null>(null);
+  const [confirmAction, setConfirmAction] = useState<'install' | 'uninstall' | null>(null);
   const [checkingEnv, setCheckingEnv] = useState(false);
 
+  const initializedInstallRef = useRef(Boolean(service?.binary_path));
+  const initializedDataRef = useRef(Boolean(service?.state_dir));
+  const autoRanRef = useRef(false);
+
+  // Populate path inputs once when service info first arrives, without fighting user clearing
   useEffect(() => {
-    if (!installDir && service?.binary_path) {
+    if (!initializedInstallRef.current && service?.binary_path) {
+      initializedInstallRef.current = true;
       setInstallDir(parentDir(service.binary_path));
     }
-    if (!dataDir && service?.state_dir) {
+    if (!initializedDataRef.current && service?.state_dir) {
+      initializedDataRef.current = true;
       setDataDir(service.state_dir);
     }
-  }, [service?.binary_path, service?.state_dir, installDir, dataDir]);
+  }, [service?.binary_path, service?.state_dir]);
 
-  const runDiagnostics = async (silent = false) => {
-    setCheckingEnv(true);
-    try {
-      const res = await desktopAPI.RunEnvDiagnostics();
-      setReport(res);
-      if (!silent) {
-        const items = res.items ?? [];
-        const okCount = items.filter((i) => i.status === 'ok').length;
-        const issueCount = items.length - okCount;
-        onNotify(
-          issueCount > 0 ? 'warning' : 'success',
-          `环境自检完成：${okCount} 项通过${issueCount > 0 ? `，${issueCount} 项需关注` : ''}`,
-        );
+  const runDiagnostics = useCallback(
+    async (silent = false) => {
+      setCheckingEnv(true);
+      try {
+        const res = await desktopAPI.RunEnvDiagnostics();
+        onReportChange(res);
+        if (!silent) {
+          const items = res.items ?? [];
+          const okCount = items.filter((i) => i.status === 'ok').length;
+          const issueCount = items.length - okCount;
+          onNotify(
+            issueCount > 0 ? 'warning' : 'success',
+            `环境自检完成：${okCount} 项通过${issueCount > 0 ? `，${issueCount} 项需关注` : ''}`,
+          );
+        }
+      } catch (err) {
+        onNotify('error', `环境体检失败: ${extractErrorMessage(err)}`);
+      } finally {
+        setCheckingEnv(false);
       }
-    } catch (err) {
-      onNotify('error', `环境体检失败: ${extractErrorMessage(err)}`);
-    } finally {
-      setCheckingEnv(false);
-    }
-  };
+    },
+    [onReportChange, onNotify],
+  );
 
+  // Auto-run once only if cached report is null
   useEffect(() => {
-    void runDiagnostics(true);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    if (report === null && !autoRanRef.current) {
+      autoRanRef.current = true;
+      void runDiagnostics(true);
+    }
+  }, [report, runDiagnostics]);
 
   const handleServiceAction = async (
     action: 'install' | 'start' | 'stop' | 'restart' | 'uninstall' | 'status',
@@ -90,7 +108,8 @@ export function DiagnosticsPage({
         dataDir.trim(),
       );
       onServiceUpdate(updated);
-      setConfirmUninstall(false);
+      setConfirmAction(null);
+      await onRefreshOverview().catch(() => {});
       const labels: Record<typeof action, string> = {
         install: '已安装 / 更新 Windows 系统服务',
         start: '已启动系统服务',
@@ -107,6 +126,25 @@ export function DiagnosticsPage({
     }
   };
 
+  const handleBrowseDir = async (target: 'install' | 'data') => {
+    try {
+      const title =
+        target === 'install' ? '选择程序安装目录' : '选择数据与状态目录';
+      const defaultDir = target === 'install' ? installDir : dataDir;
+      const picked = await desktopAPI.SelectDirectory(title, defaultDir);
+      if (!picked) return;
+      if (target === 'install') {
+        initializedInstallRef.current = true;
+        setInstallDir(picked);
+      } else {
+        initializedDataRef.current = true;
+        setDataDir(picked);
+      }
+    } catch (err) {
+      onNotify('error', `选择目录失败: ${extractErrorMessage(err)}`);
+    }
+  };
+
   const handleOpenDataDir = async () => {
     try {
       await desktopAPI.OpenDataDir();
@@ -116,6 +154,18 @@ export function DiagnosticsPage({
   };
 
   const svcMeta = serviceStateMeta(service?.state);
+  const svcState = service?.state;
+  const isPending = svcState === 'start_pending' || svcState === 'stop_pending';
+  const canStart =
+    Boolean(service?.installed) &&
+    svcState !== 'running' &&
+    !isPending;
+  const canStop =
+    Boolean(service?.installed) &&
+    (svcState === 'running' || svcState === 'paused') &&
+    !isPending;
+  const canRestartOrUninstall = Boolean(service?.installed) && !isPending;
+
   const items = report?.items ?? [];
   const okCount = items.filter((i) => i.status === 'ok').length;
   const warnCount = items.filter((i) => i.status === 'warn').length;
@@ -200,13 +250,25 @@ export function DiagnosticsPage({
             <label className="block text-[var(--muted-foreground)]">
               程序安装目录 (支持非 C 盘，例如 D:\OpenNoFrp\client)
             </label>
-            <input
-              type="text"
-              value={installDir}
-              onChange={(e) => setInstallDir(e.target.value)}
-              placeholder="D:\OpenNoFrp\client"
-              className="w-full mono input-field rounded-lg px-3 py-2"
-            />
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={installDir}
+                onChange={(e) => {
+                  initializedInstallRef.current = true;
+                  setInstallDir(e.target.value);
+                }}
+                placeholder="D:\OpenNoFrp\client"
+                className="flex-1 min-w-0 mono input-field rounded-lg px-3 py-2"
+              />
+              <button
+                type="button"
+                onClick={() => void handleBrowseDir('install')}
+                className="px-3 py-2 rounded-lg btn-secondary cursor-pointer shrink-0"
+              >
+                浏览…
+              </button>
+            </div>
             {service?.binary_path && (
               <div className="mono text-[11px] text-[var(--muted-foreground)] break-all">
                 当前二进制: {service.binary_path}
@@ -218,13 +280,25 @@ export function DiagnosticsPage({
             <label className="block text-[var(--muted-foreground)]">
               数据与状态目录 (NTFS ACL: SYSTEM + Administrators)
             </label>
-            <input
-              type="text"
-              value={dataDir}
-              onChange={(e) => setDataDir(e.target.value)}
-              placeholder="D:\OpenNoFrp\data\client"
-              className="w-full mono input-field rounded-lg px-3 py-2"
-            />
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={dataDir}
+                onChange={(e) => {
+                  initializedDataRef.current = true;
+                  setDataDir(e.target.value);
+                }}
+                placeholder="D:\OpenNoFrp\data\client"
+                className="flex-1 min-w-0 mono input-field rounded-lg px-3 py-2"
+              />
+              <button
+                type="button"
+                onClick={() => void handleBrowseDir('data')}
+                className="px-3 py-2 rounded-lg btn-secondary cursor-pointer shrink-0"
+              >
+                浏览…
+              </button>
+            </div>
             {service?.config_path && (
               <div className="mono text-[11px] text-[var(--muted-foreground)] break-all">
                 当前配置: {service.config_path}
@@ -237,8 +311,8 @@ export function DiagnosticsPage({
         <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--border)] text-xs">
           <button
             type="button"
-            disabled={svcBusy !== null}
-            onClick={() => void handleServiceAction('install')}
+            disabled={svcBusy !== null || isPending}
+            onClick={() => setConfirmAction('install')}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg btn-primary font-medium cursor-pointer"
           >
             {svcBusy === 'install' ? (
@@ -251,7 +325,7 @@ export function DiagnosticsPage({
 
           <button
             type="button"
-            disabled={svcBusy !== null || !service?.installed || service.state === 'running'}
+            disabled={svcBusy !== null || !canStart}
             onClick={() => void handleServiceAction('start')}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg btn-secondary cursor-pointer"
           >
@@ -265,7 +339,7 @@ export function DiagnosticsPage({
 
           <button
             type="button"
-            disabled={svcBusy !== null || !service?.installed || service.state !== 'running'}
+            disabled={svcBusy !== null || !canStop}
             onClick={() => void handleServiceAction('stop')}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg btn-secondary cursor-pointer"
           >
@@ -279,7 +353,7 @@ export function DiagnosticsPage({
 
           <button
             type="button"
-            disabled={svcBusy !== null || !service?.installed}
+            disabled={svcBusy !== null || !canRestartOrUninstall}
             onClick={() => void handleServiceAction('restart')}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg btn-secondary cursor-pointer"
           >
@@ -292,35 +366,15 @@ export function DiagnosticsPage({
           </button>
 
           <div className="ml-auto">
-            {confirmUninstall ? (
-              <div className="inline-flex items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={svcBusy !== null}
-                  onClick={() => void handleServiceAction('uninstall')}
-                  className="px-3 py-2 rounded-lg pill-error font-medium cursor-pointer"
-                >
-                  {svcBusy === 'uninstall' ? '卸载中...' : '确认卸载服务'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmUninstall(false)}
-                  className="px-2.5 py-2 rounded-lg btn-secondary cursor-pointer"
-                >
-                  取消
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                disabled={svcBusy !== null || !service?.installed}
-                onClick={() => setConfirmUninstall(true)}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg btn-secondary text-[var(--error)] cursor-pointer"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>卸载服务</span>
-              </button>
-            )}
+            <button
+              type="button"
+              disabled={svcBusy !== null || !canRestartOrUninstall}
+              onClick={() => setConfirmAction('uninstall')}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg btn-secondary text-[var(--error)] cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>卸载服务</span>
+            </button>
           </div>
         </div>
       </div>
@@ -404,6 +458,34 @@ export function DiagnosticsPage({
           )}
         </div>
       </div>
+
+      {/* Install / Uninstall UAC + Data Retention ConfirmDialog */}
+      <ConfirmDialog
+        open={confirmAction !== null}
+        title={
+          confirmAction === 'uninstall'
+            ? '确认卸载 Windows 系统服务'
+            : service?.installed
+              ? '确认更新 Windows 系统服务配置'
+              : '确认安装并注册 Windows 系统服务'
+        }
+        message={
+          confirmAction === 'uninstall'
+            ? '卸载服务将弹出 Windows UAC 管理员权限确认窗口，并停止后台穿透服务。您的数据目录与配置文件（client.toml / 凭据）将会保留，不会被自动删除。'
+            : '安装或更新 Windows SCM 服务将弹出 Windows UAC 管理员权限确认窗口，并配置 NTFS ACL 权限隔离；现有配置档案与凭据数据将予以保留。'
+        }
+        confirmLabel={
+          confirmAction === 'uninstall' ? '确认卸载服务' : '继续（触发 UAC）'
+        }
+        variant={confirmAction === 'uninstall' ? 'danger' : 'warning'}
+        busy={svcBusy === 'install' || svcBusy === 'uninstall'}
+        onConfirm={() => {
+          if (confirmAction) {
+            return handleServiceAction(confirmAction);
+          }
+        }}
+        onCancel={() => setConfirmAction(null)}
+      />
     </div>
   );
 }

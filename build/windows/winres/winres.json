@@ -1,0 +1,37 @@
+{
+  "RT_GROUP_ICON": {
+    "APP": {
+      "0000": [
+        "icon-256.png"
+      ]
+    }
+  },
+  "RT_MANIFEST": {
+    "#1": {
+      "0409": "../wails.exe.manifest"
+    }
+  },
+  "RT_VERSION": {
+    "#1": {
+      "0000": {
+        "fixed": {
+          "file_version": "0.1.0.0",
+          "product_version": "0.1.0.0"
+        },
+        "info": {
+          "0409": {
+            "CompanyName": "OpenNoFrp",
+            "FileDescription": "OpenNoFrp Desktop - Windows Client, Source-IP Diagnostics & Temporary VPN",
+            "FileVersion": "0.1.0.0",
+            "InternalName": "opennofrp-desktop",
+            "LegalCopyright": "Copyright (c) 2026 OpenNoFrp Contributors",
+            "OriginalFilename": "opennofrp-desktop.exe",
+            "ProductName": "OpenNoFrp Desktop",
+            "ProductVersion": "0.1.0",
+            "Comments": "OpenNoFrp Windows Desktop Client (Tunnel + Source-IP Diagnostics + Temp VPN)"
+          }
+        }
+      }
+    }
+  }
+}

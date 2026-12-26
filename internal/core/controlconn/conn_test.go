@@ -80,11 +80,66 @@ func TestReconnectBackoffResetsAfterEstablishedSession(t *testing.T) {
 	}
 	failureDelay := attempts[2].Sub(attempts[1])
 	resetDelay := attempts[3].Sub(attempts[2])
-	if failureDelay < 90*time.Millisecond {
+	// 100ms with ±20% jitter is >= 80ms (while 50ms with +20% is <= 60ms).
+	if failureDelay < 75*time.Millisecond {
 		t.Fatalf("consecutive failures did not back off: %v", failureDelay)
 	}
 	if resetDelay >= 150*time.Millisecond {
 		t.Fatalf("successful session did not reset backoff: %v", resetDelay)
+	}
+}
+
+func TestReconnectStopsOnFatalErrors(t *testing.T) {
+	t.Run("stops on ErrTofuRejected", func(t *testing.T) {
+		c := Client{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+		attempts := 0
+		err := c.runReconnectLoop(context.Background(), func(context.Context) error {
+			attempts++
+			return ErrTofuRejected
+		}, 10*time.Millisecond, 100*time.Millisecond)
+		if !errors.Is(err, ErrTofuRejected) {
+			t.Fatalf("err = %v, want ErrTofuRejected", err)
+		}
+		if attempts != 1 {
+			t.Fatalf("attempts = %d, want 1 (should not spin)", attempts)
+		}
+	})
+
+	t.Run("stops on unrecoverable ErrAuthFailed without token", func(t *testing.T) {
+		c := Client{
+			Cfg:    &config.Config{Server: config.ServerConfig{Addr: "127.0.0.1", Port: 17000}},
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		}
+		attempts := 0
+		err := c.runReconnectLoop(context.Background(), func(context.Context) error {
+			attempts++
+			return ErrAuthFailed
+		}, 10*time.Millisecond, 100*time.Millisecond)
+		if !errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("err = %v, want ErrAuthFailed", err)
+		}
+		if attempts != 1 {
+			t.Fatalf("attempts = %d, want 1 (should not spin)", attempts)
+		}
+	})
+}
+
+func TestJitterBackoffBounds(t *testing.T) {
+	minB := 100 * time.Millisecond
+	maxB := 500 * time.Millisecond
+	for i := 0; i < 100; i++ {
+		got := jitterBackoff(200*time.Millisecond, minB, maxB)
+		if got < 160*time.Millisecond || got > 240*time.Millisecond {
+			t.Fatalf("jitterBackoff(200ms) = %v, out of [160ms, 240ms]", got)
+		}
+		gotMin := jitterBackoff(minB, minB, maxB)
+		if gotMin < minB || gotMin > 120*time.Millisecond {
+			t.Fatalf("jitterBackoff(min) = %v, out of [%v, 120ms]", gotMin, minB)
+		}
+		gotMax := jitterBackoff(maxB, minB, maxB)
+		if gotMax < 400*time.Millisecond || gotMax > maxB {
+			t.Fatalf("jitterBackoff(max) = %v, out of [400ms, %v]", gotMax, maxB)
+		}
 	}
 }
 

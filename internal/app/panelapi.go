@@ -128,6 +128,14 @@ func (w apiRuleWire) toRuleView() RuleView {
 		Domains:          w.Domains,
 		PathPrefix:       w.PathPrefix,
 		TLSMode:          w.TLSMode,
+		RedirectHTTPS:    w.RedirectHTTPS,
+		StripPrefix:      w.StripPrefix,
+		HostRewrite:      w.HostRewrite,
+		GuardAllow:       w.GuardAllow,
+		GuardDeny:        w.GuardDeny,
+		MaxConnsPerIP:    w.MaxConnsPerIP,
+		ConnRatePerMin:   w.ConnRatePerMin,
+		BandwidthKBps:    w.BandwidthKBps,
 		PreserveSourceIP: w.PreserveSourceIP,
 		ProxyProtocol:    w.ProxyProtocol,
 		Enabled:          w.Enabled,
@@ -250,7 +258,7 @@ func (c *PanelAPIClient) ListRules(ctx context.Context, clientID string) ([]Rule
 	return out, nil
 }
 
-func ruleMutationPayload(req PanelRuleMutationRequest) map[string]any {
+func ruleMutationPayload(req PanelRuleMutationRequest, isUpdate bool) map[string]any {
 	payload := map[string]any{
 		"name":               strings.TrimSpace(req.Name),
 		"protocol":           strings.TrimSpace(req.Protocol),
@@ -259,6 +267,22 @@ func ruleMutationPayload(req PanelRuleMutationRequest) map[string]any {
 		"remote_port":        req.RemotePort,
 		"preserve_source_ip": req.PreserveSourceIP,
 		"enabled":            req.Enabled,
+	}
+	if isUpdate {
+		payload["remote_port_end"] = req.RemotePortEnd
+		payload["proxy_protocol"] = req.ProxyProtocol
+		payload["domains"] = req.Domains
+		payload["path_prefix"] = req.PathPrefix
+		payload["tls_mode"] = req.TLSMode
+		payload["redirect_https"] = req.RedirectHTTPS
+		payload["strip_prefix"] = req.StripPrefix
+		payload["host_rewrite"] = req.HostRewrite
+		payload["guard_allow"] = req.GuardAllow
+		payload["guard_deny"] = req.GuardDeny
+		payload["max_conns_per_ip"] = req.MaxConnsPerIP
+		payload["conn_rate_per_min"] = req.ConnRatePerMin
+		payload["bandwidth_kbps"] = req.BandwidthKBps
+		return payload
 	}
 	if req.RemotePortEnd > 0 {
 		payload["remote_port_end"] = req.RemotePortEnd
@@ -313,7 +337,7 @@ func (c *PanelAPIClient) CreateRule(ctx context.Context, req PanelRuleMutationRe
 		Rule apiRuleWire `json:"rule"`
 	}
 	path := "/api/v1/clients/" + url.PathEscape(req.ClientID) + "/rules"
-	if _, _, err := c.doJSON(ctx, http.MethodPost, path, ruleMutationPayload(req), &resp); err != nil {
+	if _, _, err := c.doJSON(ctx, http.MethodPost, path, ruleMutationPayload(req, false), &resp); err != nil {
 		return RuleView{}, err
 	}
 	if resp.Rule.ID == 0 && resp.ID != 0 {
@@ -332,7 +356,7 @@ func (c *PanelAPIClient) UpdateRule(ctx context.Context, ruleID int64, req Panel
 		Rule apiRuleWire `json:"rule"`
 	}
 	path := "/api/v1/rules/" + strconv.FormatInt(ruleID, 10)
-	if _, _, err := c.doJSON(ctx, http.MethodPut, path, ruleMutationPayload(req), &resp); err != nil {
+	if _, _, err := c.doJSON(ctx, http.MethodPut, path, ruleMutationPayload(req, true), &resp); err != nil {
 		return RuleView{}, err
 	}
 	return resp.Rule.toRuleView(), nil

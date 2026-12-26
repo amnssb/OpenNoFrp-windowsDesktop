@@ -1,11 +1,14 @@
 import type {
+  DataDirInfo,
   DesktopPreferences,
   EnvDiagnosticsReport,
   EventEnvelope,
   ExistingInstallation,
+  LocalPortTestResult,
   LogEntry,
   OnboardParseResult,
   OverviewStatus,
+  PageId,
   PanelClientSummary,
   PanelRuleMutationRequest,
   PanelTestResult,
@@ -28,6 +31,7 @@ interface WailsRuntime {
   EventsOff?: (...eventNames: string[]) => void;
   WindowMinimise?: () => void;
   WindowToggleMaximise?: () => void;
+  WindowIsMaximised?: () => Promise<boolean>;
   WindowHide?: () => void;
   Quit?: () => void;
 }
@@ -53,18 +57,35 @@ interface HttpBridgeEnvelope<T> {
   error?: string;
 }
 
+function getBridgeToken(): string {
+  if (typeof window === 'undefined') return '';
+  const raw = (window as unknown as { __OPENNOFRP_BRIDGE_TOKEN__?: unknown })
+    .__OPENNOFRP_BRIDGE_TOKEN__;
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
 async function invoke<T>(method: string, ...args: unknown[]): Promise<T> {
-  const wailsApp = window.go?.app?.App;
-  if (wailsApp && typeof wailsApp[method] === 'function') {
-    const res = await wailsApp[method](...args);
+  if (isWailsRuntime()) {
+    const wailsApp = window.go?.app?.App;
+    const fn = wailsApp?.[method];
+    if (typeof fn !== 'function') {
+      throw new Error(`Wails binding window.go.app.App.${method} is not available`);
+    }
+    const res = await fn(...args);
     return res as T;
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  const token = getBridgeToken();
+  if (token) {
+    headers['X-OpenNoFrp-Token'] = token;
   }
 
   const response = await fetch(`/api/desktop/${encodeURIComponent(method)}`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
+    headers,
     body: JSON.stringify(args.length > 0 ? { args } : {}),
   });
 
@@ -121,6 +142,8 @@ export const desktopAPI = {
     invoke<VPNLeaseEntry>('UpdateVPNLeaseHosts', id, hosts),
   AddVPNBookmark: (leaseID: string, bm: VPNPortBookmark) =>
     invoke<VPNLeaseEntry>('AddVPNBookmark', leaseID, bm),
+  DeleteVPNBookmark: (leaseId: string, port: number) =>
+    invoke<VPNStatus>('DeleteVPNBookmark', leaseId, port),
   ConnectVPN: (leaseID: string, verbose: boolean) =>
     invoke<VPNStatus>('ConnectVPN', leaseID, verbose),
   DisconnectVPN: () => invoke<VPNStatus>('DisconnectVPN'),
@@ -130,13 +153,22 @@ export const desktopAPI = {
   ExportRedactedLogs: () => invoke<string>('ExportRedactedLogs'),
 
   RunEnvDiagnostics: () => invoke<EnvDiagnosticsReport>('RunEnvDiagnostics'),
+  TestLocalPort: (host: string, port: number) =>
+    invoke<LocalPortTestResult>('TestLocalPort', host, port),
   ServiceAction: (action: string, installDir: string, dataDir: string) =>
     invoke<ServiceStatus>('ServiceAction', action, installDir, dataDir),
   OpenDataDir: () => invoke<void>('OpenDataDir'),
+  GetDataDirInfo: () => invoke<DataDirInfo>('GetDataDirInfo'),
+  SetCustomDataDir: (dir: string) => invoke<DataDirInfo>('SetCustomDataDir', dir),
+  SelectDirectory: (title: string, defaultDir: string) =>
+    invoke<string>('SelectDirectory', title, defaultDir),
+  SaveTextFile: (title: string, defaultFilename: string, content: string) =>
+    invoke<string>('SaveTextFile', title, defaultFilename, content),
   OpenExternalURL: (url: string) => invoke<void>('OpenExternalURL', url),
 
   CheckUpdate: () => invoke<UpdateCheckInfo>('CheckUpdate'),
   ApplyUpdate: () => invoke<string>('ApplyUpdate'),
+  RollbackUpdate: () => invoke<void>('RollbackUpdate'),
 
   PanelTestConnection: (panelURL: string, token: string) =>
     invoke<PanelTestResult>('PanelTestConnection', panelURL, token),
@@ -159,6 +191,17 @@ export function windowToggleMaximise(): void {
   window.runtime?.WindowToggleMaximise?.();
 }
 
+export async function windowIsMaximised(): Promise<boolean> {
+  if (window.runtime?.WindowIsMaximised) {
+    try {
+      return await window.runtime.WindowIsMaximised();
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export function windowClose(closeToTray: boolean): void {
   if (!window.runtime) return;
   if (closeToTray && window.runtime.WindowHide) {
@@ -179,6 +222,7 @@ export interface DesktopEventHandlers {
   onLog?: (entry: LogEntry) => void;
   onVPN?: (vpn: VPNStatus) => void;
   onTofu?: (tofu: TofuChallenge) => void;
+  onNavigate?: (page: PageId) => void;
   onConnectionChange?: (connected: boolean) => void;
 }
 
@@ -222,6 +266,10 @@ export function subscribeEvents(handlers: DesktopEventHandlers): () => void {
       case 'opennofrp:tofu':
         handlers.onTofu?.(payload as TofuChallenge);
         break;
+      case 'navigate':
+      case 'opennofrp:navigate':
+        handlers.onNavigate?.(payload as PageId);
+        break;
       default:
         break;
     }
@@ -236,6 +284,7 @@ export function subscribeEvents(handlers: DesktopEventHandlers): () => void {
       'opennofrp:log',
       'opennofrp:vpn',
       'opennofrp:tofu',
+      'opennofrp:navigate',
     ] as const;
 
     const cleanups: Array<() => void> = [];
@@ -253,7 +302,6 @@ export function subscribeEvents(handlers: DesktopEventHandlers): () => void {
       for (const off of cleanups) {
         off();
       }
-      window.runtime?.EventsOff?.(...names);
     };
   }
 
@@ -266,7 +314,11 @@ export function subscribeEvents(handlers: DesktopEventHandlers): () => void {
   const connect = () => {
     if (closed) return;
     try {
-      source = new EventSource('/api/desktop/events');
+      const token = getBridgeToken();
+      const eventsUrl = token
+        ? `/api/desktop/events?token=${encodeURIComponent(token)}`
+        : '/api/desktop/events';
+      source = new EventSource(eventsUrl);
     } catch {
       scheduleReconnect();
       return;
@@ -306,12 +358,14 @@ export function subscribeEvents(handlers: DesktopEventHandlers): () => void {
       'log',
       'vpn',
       'tofu',
+      'navigate',
       'opennofrp:status',
       'opennofrp:rules',
       'opennofrp:traffic',
       'opennofrp:log',
       'opennofrp:vpn',
       'opennofrp:tofu',
+      'opennofrp:navigate',
     ];
     for (const evName of namedEvents) {
       source.addEventListener(evName, handleRawEvent(evName) as EventListener);

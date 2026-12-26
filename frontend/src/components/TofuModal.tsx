@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { Check, Copy, Loader2, ShieldAlert, ShieldCheck, ShieldX } from 'lucide-react';
 import type { TofuChallenge } from '../types';
 import { copyToClipboard, extractErrorMessage } from '../lib/format';
@@ -12,6 +12,21 @@ export function TofuModal({ challenge, onRespond }: TofuModalProps) {
   const [submitting, setSubmitting] = useState<'accept' | 'reject' | null>(null);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState('');
+  const copyTimerRef = useRef<number | null>(null);
+  const titleId = useId();
+
+  useEffect(() => {
+    setError('');
+    setCopied(false);
+  }, [challenge?.address, challenge?.fingerprint, challenge?.pending]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   if (!challenge || !challenge.pending) return null;
 
@@ -31,19 +46,32 @@ export function TofuModal({ challenge, onRespond }: TofuModalProps) {
     const ok = await copyToClipboard(challenge.fingerprint);
     if (ok) {
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1800);
     }
   };
 
   return (
     <div className="fixed inset-0 z-[70] bg-black/60 backdrop-blur-[1px] grid place-items-center p-4">
-      <div className="w-full max-w-lg surface-card rounded-2xl p-6 space-y-4 shadow-2xl border-[var(--warning)]/60">
+      <div
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        className="w-full max-w-lg surface-card rounded-2xl p-6 space-y-4 shadow-2xl border-[var(--warning)]/60"
+      >
         <div className="flex items-start gap-3">
           <div className="w-10 h-10 rounded-xl pill-warning grid place-items-center shrink-0">
             <ShieldAlert className="w-5 h-5" />
           </div>
           <div className="min-w-0">
-            <h2 className="text-base font-semibold">首次连接 TLS 证书指纹核对 (TOFU)</h2>
+            <h2 id={titleId} className="text-base font-semibold">
+              首次连接 TLS 证书指纹核对 (TOFU)
+            </h2>
             <p className="text-xs text-[var(--muted-foreground)] mt-0.5 leading-relaxed">
               当前配置未预先锁定服务端指纹。为防止中间人攻击，请与 OpenNoFrp 面板或服务端启动日志核对以下 SHA-256 指纹是否完全一致。
             </p>

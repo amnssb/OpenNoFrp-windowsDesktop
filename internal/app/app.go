@@ -39,9 +39,11 @@ type AppOptions struct {
 	SvcMgr      platform.ServiceManager
 	HTTPClient  *http.Client
 	EngineOpts  EngineOptions
+	SelectDirFn func(ctx context.Context, title, defaultDir string) (string, error)
+	SaveFileFn  func(ctx context.Context, title, defaultFilename string) (string, error)
 }
 
-// App is the Wails v2 bound desktop backend controller exposing all 39 exact
+// App is the Wails v2 bound desktop backend controller exposing all 46 exact
 // frontend API methods, seamlessly bridging either the privileged background
 // daemon (via LocalIPCProxy) or an in-process portable Engine.
 type App struct {
@@ -52,18 +54,23 @@ type App struct {
 	ipcAddr     string
 	ipcProxy    *LocalIPCProxy
 	httpClient  *http.Client
+	selectDirFn func(ctx context.Context, title, defaultDir string) (string, error)
+	saveFileFn  func(ctx context.Context, title, defaultFilename string) (string, error)
 
-	mu            sync.RWMutex
-	runCtx        context.Context
-	runCancel     context.CancelFunc
-	emitFn        func(eventName string, payload any)
-	trayUpdateFn  func(platform.TrayState)
-	trayState     platform.TrayState
-	runtimeMode   RuntimeMode
-	daemonConn    bool
-	sseCancel     context.CancelFunc
-	sseRunning    bool
-	localLogUnsub func()
+	mu               sync.RWMutex
+	runCtx           context.Context
+	runCancel        context.CancelFunc
+	emitFn           func(eventName string, payload any)
+	trayUpdateFn     func(platform.TrayState)
+	trayState        platform.TrayState
+	runtimeMode      RuntimeMode
+	daemonConn       bool
+	daemonActiveProf *IPCActiveProfileResponse
+	ipcFailCount     int
+	sseCancel        context.CancelFunc
+	sseRunning       bool
+	sseGen           uint64
+	localLogUnsub    func()
 
 	subMu     sync.RWMutex
 	nextSubID uint64
@@ -110,9 +117,32 @@ func NewApp(opts AppOptions) (*App, error) {
 		ipcAddr:     ipcAddr,
 		ipcProxy:    NewLocalIPCProxy(ipcAddr),
 		httpClient:  opts.HTTPClient,
+		selectDirFn: opts.SelectDirFn,
+		saveFileFn:  opts.SaveFileFn,
 		runtimeMode: RuntimeModePortable,
 		subs:        make(map[uint64]chan EventEnvelope),
 	}, nil
+}
+
+func (a *App) baseCtx() context.Context {
+	a.mu.RLock()
+	ctx := a.runCtx
+	a.mu.RUnlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+// SetDialogHandlers configures native OS directory/file picker callbacks for GUI mode.
+func (a *App) SetDialogHandlers(
+	selectDirFn func(ctx context.Context, title, defaultDir string) (string, error),
+	saveFileFn func(ctx context.Context, title, defaultFilename string) (string, error),
+) {
+	a.mu.Lock()
+	a.selectDirFn = selectDirFn
+	a.saveFileFn = saveFileFn
+	a.mu.Unlock()
 }
 
 // Engine exposes the in-process engine (primarily for tests and diagnostics).
@@ -166,6 +196,15 @@ func (a *App) Startup(ctx context.Context, emit func(eventName string, payload a
 			}
 		}
 	}()
+
+	// Sync AutoStartTray preference with Windows HKCU Run registry on startup.
+	if enabled, err := a.svcMgr.GetAutoStart(autoStartRegistryName); err == nil {
+		prefs := a.store.GetPreferences()
+		if prefs.AutoStartTray != enabled {
+			prefs.AutoStartTray = enabled
+			_, _ = a.store.SavePreferences(prefs)
+		}
+	}
 
 	// Probe privileged daemon immediately once, then monitor every 5 seconds.
 	a.refreshDaemonConnection(runCtx)
@@ -294,7 +333,7 @@ func (a *App) daemonMonitorLoop(ctx context.Context) {
 
 func (a *App) refreshDaemonConnection(parentCtx context.Context) {
 	if parentCtx == nil {
-		parentCtx = context.Background()
+		parentCtx = a.baseCtx()
 	}
 	prefs := a.store.GetPreferences()
 	if strings.EqualFold(strings.TrimSpace(prefs.PreferredMode), "portable") {
@@ -306,28 +345,67 @@ func (a *App) refreshDaemonConnection(parentCtx context.Context) {
 	defer cancel()
 
 	if _, err := a.ipcProxy.Health(probeCtx); err != nil {
-		a.disconnectDaemonMode()
+		a.noteDaemonIPCFailure()
 		return
 	}
+	a.noteDaemonIPCSuccess()
 
-	a.mu.Lock()
+	a.mu.RLock()
 	alreadyRunning := a.daemonConn && a.sseRunning
+	a.mu.RUnlock()
+
 	if !alreadyRunning {
+		// Stop any in-process portable tunnel or VPN before switching to service mode.
+		_ = a.engine.StopTunnel()
+		_ = a.engine.DisconnectVPN()
+
+		var activeProfCopy *IPCActiveProfileResponse
+		if ap, err := a.ipcProxy.GetActiveProfile(probeCtx); err == nil {
+			activeProfCopy = &ap
+		}
+
+		a.mu.Lock()
+		if a.daemonConn && a.sseRunning {
+			a.mu.Unlock()
+			return
+		}
 		a.daemonConn = true
 		a.runtimeMode = RuntimeModeService
+		a.daemonActiveProf = activeProfCopy
+		a.ipcFailCount = 0
 		if a.sseCancel != nil {
 			a.sseCancel()
 		}
 		sseCtx, sseCancel := context.WithCancel(parentCtx)
 		a.sseCancel = sseCancel
 		a.sseRunning = true
+		a.sseGen++
+		gen := a.sseGen
 		a.mu.Unlock()
 
-		go a.runDaemonSSERelay(sseCtx)
+		go a.runDaemonSSERelay(sseCtx, gen)
 		a.emitCurrentOverview()
 		return
 	}
+}
+
+func (a *App) noteDaemonIPCSuccess() {
+	a.mu.Lock()
+	a.ipcFailCount = 0
 	a.mu.Unlock()
+}
+
+func (a *App) noteDaemonIPCFailure() {
+	a.mu.Lock()
+	a.ipcFailCount++
+	shouldDisconnect := a.daemonConn && a.ipcFailCount >= 2
+	if shouldDisconnect {
+		a.ipcFailCount = 0
+	}
+	a.mu.Unlock()
+	if shouldDisconnect {
+		a.disconnectDaemonMode()
+	}
 }
 
 func (a *App) disconnectDaemonMode() {
@@ -335,6 +413,8 @@ func (a *App) disconnectDaemonMode() {
 	wasConnected := a.daemonConn
 	a.daemonConn = false
 	a.runtimeMode = RuntimeModePortable
+	a.daemonActiveProf = nil
+	a.ipcFailCount = 0
 	a.sseRunning = false
 	if a.sseCancel != nil {
 		a.sseCancel()
@@ -347,17 +427,22 @@ func (a *App) disconnectDaemonMode() {
 	}
 }
 
-func (a *App) runDaemonSSERelay(ctx context.Context) {
+func (a *App) runDaemonSSERelay(ctx context.Context, gen uint64) {
 	err := a.ipcProxy.StreamEvents(ctx, func(ev EventEnvelope) {
 		a.dispatchEvent(ev)
 	})
 
 	a.mu.Lock()
+	if a.sseGen != gen {
+		a.mu.Unlock()
+		return
+	}
 	a.sseRunning = false
 	wasConnected := a.daemonConn
 	if ctx.Err() == nil {
 		a.daemonConn = false
 		a.runtimeMode = RuntimeModePortable
+		a.daemonActiveProf = nil
 	}
 	a.mu.Unlock()
 
@@ -433,10 +518,34 @@ func (a *App) enrichOverview(ov OverviewStatus) OverviewStatus {
 	a.mu.RLock()
 	mode := a.runtimeMode
 	daemonConn := a.daemonConn
+	daemonProf := a.daemonActiveProf
 	a.mu.RUnlock()
 
 	ov.RuntimeMode = mode
 	ov.DaemonConnected = daemonConn
+
+	if daemonConn && mode == RuntimeModeService && daemonProf != nil {
+		if ov.ActiveProfileID == "" && daemonProf.ProfileID != "" {
+			ov.ActiveProfileID = daemonProf.ProfileID
+		}
+		if ov.ActiveProfileName == "" && daemonProf.ProfileName != "" {
+			ov.ActiveProfileName = daemonProf.ProfileName
+		}
+		if ov.ServerAddress == "" && daemonProf.ServerAddr != "" {
+			port := daemonProf.ServerPort
+			if port <= 0 {
+				port = 17000
+			}
+			ov.ServerAddress = net.JoinHostPort(daemonProf.ServerAddr, strconv.Itoa(port))
+		}
+		if ov.ClientID == "" && daemonProf.ClientID != "" {
+			ov.ClientID = daemonProf.ClientID
+		}
+		if ov.Fingerprint == "" && daemonProf.Fingerprint != "" {
+			ov.Fingerprint = daemonProf.Fingerprint
+		}
+	}
+
 	if ov.ActiveProfileID == "" {
 		ov.ActiveProfileID = prof.ID
 	}
@@ -527,13 +636,19 @@ func (a *App) GetOverview() (OverviewStatus, error) {
 	prof, _ := a.store.ActiveProfile()
 
 	if a.isDaemonConnected() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(a.baseCtx(), 5*time.Second)
 		defer cancel()
 		if st, err := a.ipcProxy.GetStatus(ctx); err == nil {
+			a.noteDaemonIPCSuccess()
+			if ap, apErr := a.ipcProxy.GetActiveProfile(ctx); apErr == nil {
+				a.mu.Lock()
+				a.daemonActiveProf = &ap
+				a.mu.Unlock()
+			}
 			st.Service = svc
 			return a.enrichOverview(st), nil
 		}
-		a.disconnectDaemonMode()
+		a.noteDaemonIPCFailure()
 	}
 
 	ov := a.engine.OverviewStatus(svc, prof, RuntimeModePortable, false)
@@ -543,12 +658,13 @@ func (a *App) GetOverview() (OverviewStatus, error) {
 // 2. GetRules returns active forwarded rules merged with local metrics and source-IP diagnostics.
 func (a *App) GetRules() ([]RuleView, error) {
 	if a.isDaemonConnected() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(a.baseCtx(), 5*time.Second)
 		defer cancel()
 		if rules, err := a.ipcProxy.GetRules(ctx, false); err == nil {
+			a.noteDaemonIPCSuccess()
 			return rules, nil
 		}
-		a.disconnectDaemonMode()
+		a.noteDaemonIPCFailure()
 	}
 	return a.engine.GetRules(nil), nil
 }
@@ -556,12 +672,13 @@ func (a *App) GetRules() ([]RuleView, error) {
 // 3. RefreshRuleDiagnostics forces a live local socket scan and re-evaluates rule source-IP health.
 func (a *App) RefreshRuleDiagnostics() ([]RuleView, error) {
 	if a.isDaemonConnected() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		ctx, cancel := context.WithTimeout(a.baseCtx(), 8*time.Second)
 		defer cancel()
 		if rules, err := a.ipcProxy.GetRules(ctx, true); err == nil {
+			a.noteDaemonIPCSuccess()
 			return rules, nil
 		}
-		a.disconnectDaemonMode()
+		a.noteDaemonIPCFailure()
 	}
 	return a.engine.RefreshRuleDiagnostics(nil), nil
 }
@@ -573,11 +690,19 @@ func (a *App) StartTunnel() error {
 		return errors.New("当前配置档案缺少配置文件路径")
 	}
 	if a.isDaemonConnected() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		ctx, cancel := context.WithTimeout(a.baseCtx(), 8*time.Second)
 		defer cancel()
+		if raw, err := os.ReadFile(prof.ConfigPath); err == nil && len(raw) > 0 && prof.ID != "" {
+			if err := a.ipcProxy.StartProfileTunnel(ctx, prof.ID, prof.Name, string(raw)); err != nil {
+				return err
+			}
+			a.noteDaemonIPCSuccess()
+			return nil
+		}
 		if err := a.ipcProxy.StartTunnel(ctx, prof.ConfigPath, prof.StateDir); err != nil {
 			return err
 		}
+		a.noteDaemonIPCSuccess()
 		return nil
 	}
 	return a.engine.StartTunnel(prof.ConfigPath, prof.StateDir)
@@ -586,9 +711,13 @@ func (a *App) StartTunnel() error {
 // 5. StopTunnel stops the active control tunnel.
 func (a *App) StopTunnel() error {
 	if a.isDaemonConnected() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		ctx, cancel := context.WithTimeout(a.baseCtx(), 8*time.Second)
 		defer cancel()
-		return a.ipcProxy.StopTunnel(ctx)
+		err := a.ipcProxy.StopTunnel(ctx)
+		if err == nil {
+			a.noteDaemonIPCSuccess()
+		}
+		return err
 	}
 	return a.engine.StopTunnel()
 }
@@ -597,11 +726,12 @@ func (a *App) StopTunnel() error {
 func (a *App) ReconnectTunnel() error {
 	prof, _ := a.store.ActiveProfile()
 	if a.isDaemonConnected() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		ctx, cancel := context.WithTimeout(a.baseCtx(), 8*time.Second)
 		defer cancel()
 		if err := a.ipcProxy.ReconnectTunnel(ctx); err != nil {
-			return a.ipcProxy.StartTunnel(ctx, prof.ConfigPath, prof.StateDir)
+			return a.StartTunnel()
 		}
+		a.noteDaemonIPCSuccess()
 		return nil
 	}
 	if err := a.engine.ReconnectTunnel(); err != nil && prof.ConfigPath != "" {
@@ -613,7 +743,7 @@ func (a *App) ReconnectTunnel() error {
 // 7. RespondTofu approves or rejects a pending TOFU server certificate fingerprint prompt.
 func (a *App) RespondTofu(accept bool) error {
 	if a.isDaemonConnected() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(a.baseCtx(), 5*time.Second)
 		defer cancel()
 		return a.ipcProxy.RespondTofu(ctx, accept)
 	}
@@ -660,8 +790,14 @@ func (a *App) ActivateProfile(id string) (OverviewStatus, error) {
 		return OverviewStatus{}, err
 	}
 
-	if wasRunning && prof.ServerAddr != "" && prof.ConfigPath != "" {
-		_ = a.StartTunnel()
+	if wasRunning {
+		if prof.ServerAddr == "" || prof.ConfigPath == "" {
+			_ = a.StopTunnel()
+		} else {
+			if err := a.StartTunnel(); err != nil {
+				return OverviewStatus{}, err
+			}
+		}
 	}
 	ov, err := a.GetOverview()
 	if err == nil {
@@ -685,17 +821,14 @@ func (a *App) SavePreferences(prefs DesktopPreferences) (DesktopPreferences, err
 
 	if saved.AutoStartTray != prev.AutoStartTray {
 		if exe, exeErr := os.Executable(); exeErr == nil && exe != "" {
-			if setErr := a.svcMgr.SetAutoStart(autoStartRegistryName, exe, "", saved.AutoStartTray); setErr != nil && !errors.Is(setErr, platform.ErrUnsupportedPlatform) {
+			if setErr := a.svcMgr.SetAutoStart(autoStartRegistryName, exe, "--minimized", saved.AutoStartTray); setErr != nil && !errors.Is(setErr, platform.ErrUnsupportedPlatform) {
 				return saved, fmt.Errorf("已保存偏好，但更新开机自启动注册表失败: %w", setErr)
 			}
 		}
 	}
 
 	if saved.PreferredMode != prev.PreferredMode {
-		a.mu.RLock()
-		ctx := a.runCtx
-		a.mu.RUnlock()
-		a.refreshDaemonConnection(ctx)
+		a.refreshDaemonConnection(a.baseCtx())
 	}
 
 	return saved, nil
@@ -703,7 +836,7 @@ func (a *App) SavePreferences(prefs DesktopPreferences) (DesktopPreferences, err
 
 // 14. ParseOnboardInput parses a pasted client.toml snippet or HTTPS install command.
 func (a *App) ParseOnboardInput(raw string) (OnboardParseResult, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(a.baseCtx(), 12*time.Second)
 	defer cancel()
 	res, err := ParseSmartOnboardInput(ctx, raw, a.httpClient)
 	if err != nil {
@@ -876,12 +1009,13 @@ func (a *App) installAndStartServiceForProfile(prof Profile) error {
 // 17. GetVPNStatus returns live Temporary VPN status merged with saved leases.
 func (a *App) GetVPNStatus() (VPNStatus, error) {
 	if a.isDaemonConnected() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(a.baseCtx(), 5*time.Second)
 		defer cancel()
 		if st, err := a.ipcProxy.GetVPNStatus(ctx); err == nil {
+			a.noteDaemonIPCSuccess()
 			return a.enrichVPNStatus(st), nil
 		}
-		a.disconnectDaemonMode()
+		a.noteDaemonIPCFailure()
 	}
 	return a.enrichVPNStatus(a.engine.GetVPNStatus(nil)), nil
 }
@@ -940,6 +1074,15 @@ func (a *App) AddVPNBookmark(leaseID string, bm VPNPortBookmark) (VPNLeaseEntry,
 	return entry, nil
 }
 
+// DeleteVPNBookmark removes a port bookmark from a saved VPN lease.
+func (a *App) DeleteVPNBookmark(leaseID string, port int) (VPNStatus, error) {
+	if err := a.store.DeleteVPNBookmark(leaseID, port); err != nil {
+		return VPNStatus{}, err
+	}
+	a.emitCurrentVPN()
+	return a.GetVPNStatus()
+}
+
 // 22. ConnectVPN starts the Temporary VPN using the saved lease via daemon IPC or in-process engine.
 func (a *App) ConnectVPN(leaseID string, verbose bool) (VPNStatus, error) {
 	lease, ok := a.store.GetVPNLeaseConfig(leaseID)
@@ -948,12 +1091,13 @@ func (a *App) ConnectVPN(leaseID string, verbose bool) (VPNStatus, error) {
 	}
 
 	if a.isDaemonConnected() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(a.baseCtx(), 15*time.Second)
 		defer cancel()
 		st, err := a.ipcProxy.ConnectVPN(ctx, lease.ID, lease.Config, verbose)
 		if err != nil {
 			return VPNStatus{}, err
 		}
+		a.noteDaemonIPCSuccess()
 		enriched := a.enrichVPNStatus(st)
 		a.dispatchEvent(EventEnvelope{Type: "vpn", Timestamp: time.Now(), Payload: enriched})
 		return enriched, nil
@@ -968,12 +1112,13 @@ func (a *App) ConnectVPN(leaseID string, verbose bool) (VPNStatus, error) {
 // 23. DisconnectVPN stops any active Temporary VPN session.
 func (a *App) DisconnectVPN() (VPNStatus, error) {
 	if a.isDaemonConnected() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(a.baseCtx(), 10*time.Second)
 		defer cancel()
 		st, err := a.ipcProxy.DisconnectVPN(ctx)
 		if err != nil {
 			return VPNStatus{}, err
 		}
+		a.noteDaemonIPCSuccess()
 		enriched := a.enrichVPNStatus(st)
 		a.dispatchEvent(EventEnvelope{Type: "vpn", Timestamp: time.Now(), Payload: enriched})
 		return enriched, nil
@@ -990,12 +1135,13 @@ func (a *App) GetLogs(limit int) ([]LogEntry, error) {
 		limit = 200
 	}
 	if a.isDaemonConnected() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(a.baseCtx(), 5*time.Second)
 		defer cancel()
 		if entries, err := a.ipcProxy.GetLogs(ctx, limit); err == nil {
+			a.noteDaemonIPCSuccess()
 			return entries, nil
 		}
-		a.disconnectDaemonMode()
+		a.noteDaemonIPCFailure()
 	}
 	return a.engine.GetLogs(limit), nil
 }
@@ -1003,7 +1149,7 @@ func (a *App) GetLogs(limit int) ([]LogEntry, error) {
 // 25. ClearLogs empties the in-memory log buffer.
 func (a *App) ClearLogs() error {
 	if a.isDaemonConnected() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(a.baseCtx(), 5*time.Second)
 		defer cancel()
 		return a.ipcProxy.ClearLogs(ctx)
 	}
@@ -1014,12 +1160,13 @@ func (a *App) ClearLogs() error {
 // 26. ExportRedactedLogs returns recent logs with sensitive tokens/secrets redacted.
 func (a *App) ExportRedactedLogs() (string, error) {
 	if a.isDaemonConnected() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(a.baseCtx(), 5*time.Second)
 		defer cancel()
 		if text, err := a.ipcProxy.ExportRedactedLogs(ctx, engineLogRingCapacity); err == nil {
+			a.noteDaemonIPCSuccess()
 			return text, nil
 		}
-		a.disconnectDaemonMode()
+		a.noteDaemonIPCFailure()
 	}
 	return a.engine.ExportRedactedLogs(engineLogRingCapacity), nil
 }
@@ -1039,22 +1186,51 @@ func (a *App) RunEnvDiagnostics() (platform.EnvDiagnosticsReport, error) {
 
 	if a.isDaemonConnected() {
 		opts.IPCMode = "pipe"
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(a.baseCtx(), 10*time.Second)
 		defer cancel()
 		if report, err := a.ipcProxy.RunDiagnostics(ctx, opts); err == nil {
+			a.noteDaemonIPCSuccess()
 			return report, nil
 		}
-		a.disconnectDaemonMode()
+		a.noteDaemonIPCFailure()
 		opts.IPCMode = "portable"
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(a.baseCtx(), 10*time.Second)
 	defer cancel()
 	report := platform.RunEnvDiagnostics(ctx, opts)
 	if report.Items == nil {
 		report.Items = []platform.EnvCheckItem{}
 	}
 	return report, nil
+}
+
+// TestLocalPort probes whether a local TCP port is reachable.
+func (a *App) TestLocalPort(host string, port int) (LocalPortTestResult, error) {
+	if port <= 0 || port > 65535 {
+		return LocalPortTestResult{Reachable: false, Error: "端口号必须为 1-65535"}, errors.New("端口号必须为 1-65535")
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	start := time.Now()
+	dialer := net.Dialer{Timeout: 2 * time.Second}
+	conn, err := dialer.DialContext(a.baseCtx(), "tcp", addr)
+	latency := time.Since(start).Milliseconds()
+	if err != nil {
+		return LocalPortTestResult{
+			Reachable: false,
+			LatencyMs: latency,
+			Error:     err.Error(),
+		}, nil
+	}
+	_ = conn.Close()
+	return LocalPortTestResult{
+		Reachable: true,
+		LatencyMs: latency,
+	}, nil
 }
 
 // 28. ServiceAction manages the OpenNoFrpClient Windows SCM service, triggering UAC elevation on demand.
@@ -1118,10 +1294,8 @@ func (a *App) ServiceAction(action string, installDir string, dataDir string) (p
 			}
 		}, 5*time.Second)
 
-		a.mu.RLock()
-		ctx := a.runCtx
-		a.mu.RUnlock()
-		a.refreshDaemonConnection(ctx)
+		a.engine.InvalidateServiceCache()
+		a.refreshDaemonConnection(a.baseCtx())
 		a.emitCurrentOverview()
 		return a.svcMgr.Status(a.serviceName)
 	}
@@ -1162,10 +1336,8 @@ func (a *App) ServiceAction(action string, installDir string, dataDir string) (p
 		}
 	}
 
-	a.mu.RLock()
-	ctx := a.runCtx
-	a.mu.RUnlock()
-	a.refreshDaemonConnection(ctx)
+	a.engine.InvalidateServiceCache()
+	a.refreshDaemonConnection(a.baseCtx())
 	a.emitCurrentOverview()
 	return a.svcMgr.Status(a.serviceName)
 }
@@ -1257,6 +1429,65 @@ func (a *App) OpenDataDir() error {
 	return a.svcMgr.OpenFolder(dir)
 }
 
+// GetDataDirInfo returns the active desktop data directory and portable mode status.
+func (a *App) GetDataDirInfo() DataDirInfo {
+	return DataDirInfo{
+		DataDir:    a.store.baseDir,
+		IsPortable: IsPortableMode(),
+		ConfigDir:  config.DefaultStateDir(),
+	}
+}
+
+// SetCustomDataDir persists a custom desktop data directory preference (takes effect on restart).
+func (a *App) SetCustomDataDir(dir string) (DataDirInfo, error) {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed != "" {
+		abs, err := filepath.Abs(trimmed)
+		if err != nil {
+			return DataDirInfo{}, fmt.Errorf("无效的数据目录路径: %w", err)
+		}
+		trimmed = abs
+		if err := winsec.EnsurePrivateDir(trimmed); err != nil {
+			return DataDirInfo{}, fmt.Errorf("无法创建或访问数据目录: %w", err)
+		}
+	}
+	if err := SetCustomDataDirPreference(trimmed); err != nil {
+		return DataDirInfo{}, err
+	}
+	effective := trimmed
+	if effective == "" {
+		effective = DefaultDesktopStoreDir()
+	}
+	return DataDirInfo{
+		DataDir:    effective,
+		IsPortable: IsPortableMode(),
+		ConfigDir:  config.DefaultStateDir(),
+	}, nil
+}
+
+// SelectDirectory opens a native directory picker dialog when running in the desktop GUI.
+func (a *App) SelectDirectory(title, defaultDir string) (string, error) {
+	if a.selectDirFn == nil {
+		return "", errors.New("当前运行环境不支持原生目录选择对话框")
+	}
+	return a.selectDirFn(a.baseCtx(), title, defaultDir)
+}
+
+// SaveTextFile opens a native save file dialog (when available) and writes content to disk.
+func (a *App) SaveTextFile(title, defaultFilename, content string) (string, error) {
+	if a.saveFileFn == nil {
+		return "", errors.New("当前运行环境不支持原生文件保存对话框")
+	}
+	chosen, err := a.saveFileFn(a.baseCtx(), title, defaultFilename)
+	if err != nil || strings.TrimSpace(chosen) == "" {
+		return chosen, err
+	}
+	if err := os.WriteFile(chosen, []byte(content), 0o600); err != nil {
+		return "", fmt.Errorf("保存文件失败: %w", err)
+	}
+	return chosen, nil
+}
+
 // 30. OpenExternalURL opens a validated http:// or https:// URL in the default browser.
 func (a *App) OpenExternalURL(rawURL string) error {
 	return a.svcMgr.OpenURL(rawURL)
@@ -1264,13 +1495,21 @@ func (a *App) OpenExternalURL(rawURL string) error {
 
 // 31. CheckUpdate checks upstream OpenNoFrp GitHub Releases for a newer version.
 func (a *App) CheckUpdate() (UpdateCheckInfo, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(a.baseCtx(), 15*time.Second)
 	defer cancel()
+
+	hasRollback := false
+	if exe, exeErr := os.Executable(); exeErr == nil && exe != "" {
+		if _, statErr := os.Stat(exe + ".bak"); statErr == nil {
+			hasRollback = true
+		}
+	}
 
 	info, err := updater.CheckUpdate(ctx, version.Version)
 	if err != nil {
 		return UpdateCheckInfo{
 			CurrentVersion: version.Version,
+			HasRollback:    hasRollback,
 			Error:          err.Error(),
 		}, nil
 	}
@@ -1278,6 +1517,7 @@ func (a *App) CheckUpdate() (UpdateCheckInfo, error) {
 		CurrentVersion: info.CurrentVersion,
 		LatestVersion:  info.LatestVersion,
 		HasUpdate:      info.HasUpdate,
+		HasRollback:    hasRollback,
 		ReleaseURL:     info.ReleaseURL,
 		Notes:          info.ReleaseNotes,
 	}, nil
@@ -1285,10 +1525,21 @@ func (a *App) CheckUpdate() (UpdateCheckInfo, error) {
 
 // 32. ApplyUpdate invokes verified self-update and returns a user-facing status summary.
 func (a *App) ApplyUpdate() (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	if runtime.GOOS == "windows" && !a.svcMgr.IsElevated() {
+		if exe, exeErr := os.Executable(); exeErr == nil && exe != "" {
+			if !isDirWritable(filepath.Dir(exe)) {
+				if err := a.svcMgr.RunElevated(exe, []string{"update", "-component", "opennofrp-desktop"}); err != nil {
+					return "", fmt.Errorf("提权执行更新失败: %w", err)
+				}
+				return "已启动提权更新程序，更新完成后请重启应用", nil
+			}
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(a.baseCtx(), 3*time.Minute)
 	defer cancel()
 
-	res, err := updater.SelfUpdateWithResult(ctx, "opennofrp-client")
+	res, err := updater.SelfUpdateWithResult(ctx, "opennofrp-desktop")
 	if err != nil {
 		return "", err
 	}
@@ -1296,6 +1547,26 @@ func (a *App) ApplyUpdate() (string, error) {
 		return fmt.Sprintf("当前已是最新版本 (%s)", res.Version), nil
 	}
 	return fmt.Sprintf("已更新至 %s，请重启应用或系统服务以生效", res.Version), nil
+}
+
+// RollbackUpdate restores the previous executable from the .bak backup file.
+func (a *App) RollbackUpdate() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("无法定位当前可执行文件: %w", err)
+	}
+	return updater.RestorePrevious(exe)
+}
+
+func isDirWritable(dir string) bool {
+	tmp, err := os.CreateTemp(dir, ".opennofrp-wcheck-*")
+	if err != nil {
+		return false
+	}
+	name := tmp.Name()
+	_ = tmp.Close()
+	_ = os.Remove(name)
+	return true
 }
 
 // --- Optional Web Panel API Integration (/api/v1/*) ---
@@ -1316,6 +1587,9 @@ func (a *App) activePanelClient() (*PanelAPIClient, Profile, error) {
 func (a *App) PanelTestConnection(panelURL string, token string) (PanelTestResult, error) {
 	prof, meta := a.store.ActiveProfile()
 	trimmedToken := strings.TrimSpace(token)
+	if trimmedToken == "" {
+		trimmedToken = a.store.FindStoredPanelToken(panelURL)
+	}
 	if trimmedToken == "" && meta.PanelAPIToken != "" {
 		normInput, err1 := normalizePanelURL(panelURL)
 		normSaved, err2 := normalizePanelURL(meta.PanelURL)
@@ -1329,7 +1603,7 @@ func (a *App) PanelTestConnection(panelURL string, token string) (PanelTestResul
 		return PanelTestResult{OK: false, Message: err.Error()}, err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(a.baseCtx(), 12*time.Second)
 	defer cancel()
 	res, err := client.TestConnection(ctx)
 	if err != nil {
@@ -1352,7 +1626,7 @@ func (a *App) PanelListClients() ([]PanelClientSummary, error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(a.baseCtx(), 12*time.Second)
 	defer cancel()
 	list, err := client.ListClients(ctx)
 	if err != nil {
@@ -1370,7 +1644,7 @@ func (a *App) PanelListRules(clientID string) ([]RuleView, error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(a.baseCtx(), 12*time.Second)
 	defer cancel()
 
 	rules, err := client.ListRules(ctx, clientID)
@@ -1481,7 +1755,7 @@ func (a *App) PanelCreateRule(req PanelRuleMutationRequest) (RuleView, error) {
 	if err != nil {
 		return RuleView{}, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(a.baseCtx(), 12*time.Second)
 	defer cancel()
 	return client.CreateRule(ctx, req)
 }
@@ -1492,7 +1766,7 @@ func (a *App) PanelUpdateRule(ruleID int64, req PanelRuleMutationRequest) (RuleV
 	if err != nil {
 		return RuleView{}, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(a.baseCtx(), 12*time.Second)
 	defer cancel()
 	return client.UpdateRule(ctx, ruleID, req)
 }
@@ -1503,7 +1777,7 @@ func (a *App) PanelSetRuleEnabled(ruleID int64, enabled bool) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(a.baseCtx(), 12*time.Second)
 	defer cancel()
 	return client.SetRuleEnabled(ctx, ruleID, enabled)
 }
@@ -1514,7 +1788,7 @@ func (a *App) PanelDeleteRule(ruleID int64) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(a.baseCtx(), 12*time.Second)
 	defer cancel()
 	return client.DeleteRule(ctx, ruleID)
 }
