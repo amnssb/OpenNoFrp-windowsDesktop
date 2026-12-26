@@ -58,7 +58,7 @@ function Resolve-CleanVersion {
         }
     }
     if ([string]::IsNullOrWhiteSpace($v)) {
-        $v = '0.1.3'
+        $v = '0.1.4'
     }
     return $v.TrimStart('v', 'V')
 }

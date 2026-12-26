@@ -23,7 +23,7 @@ usage() {
 Usage: scripts/cross-build-windows.sh [options]
 
 Options:
-  --version <ver>     Release version (default: read from wails.json or 0.1.3)
+  --version <ver>     Release version (default: read from wails.json or 0.1.4)
   --archs "<list>"    Space-separated Windows GOARCH list (default: "amd64 arm64")
   --out-dir <dir>     Output directory (default: ./dist)
   --skip-frontend     Skip building frontend/dist
@@ -76,7 +76,7 @@ resolve_version() {
     raw="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(d.get("info",{}).get("productVersion",""))' "${REPO_ROOT}/wails.json" 2>/dev/null || true)"
   fi
   if [[ -z "$raw" ]]; then
-    raw="0.1.3"
+    raw="0.1.4"
   fi
   raw="${raw#v}"
   raw="${raw#V}"

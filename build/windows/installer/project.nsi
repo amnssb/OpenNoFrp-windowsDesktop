@@ -31,10 +31,10 @@ RequestExecutionLevel admin
   !define PRODUCT_WEB_SITE "https://github.com/amnssb/OpenNoFrp-windowsDesktop"
 !endif
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "0.1.3"
+  !define PRODUCT_VERSION "0.1.4"
 !endif
 !ifndef PRODUCT_VERSION_4
-  !define PRODUCT_VERSION_4 "0.1.3.0"
+  !define PRODUCT_VERSION_4 "0.1.4.0"
 !endif
 !ifndef BUILD_ARCH
   !define BUILD_ARCH "amd64"
